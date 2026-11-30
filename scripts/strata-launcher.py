@@ -14,8 +14,9 @@ Responsibilities (and deliberately nothing else):
 - applies memory limits (RLIMIT_MEMLOCK) for the HIP allocator,
 - reads `-config.json` (written at install time) for argv, env and cwd,
 - supervises the engine: start, readiness, idle RAM cache clear (flushing
-  parked conversations to Strata's persistent SSD spill tier), SIGUSR1/2
-  pre-suspend reclaim, and teardown.
+  parked conversations to Strata's persistent SSD spill tier), SIGUSR1
+  pre-suspend reclaim (SIGUSR2 from the sleep hook is accepted and ignored),
+  and teardown.
 
 What it does NOT do, by design:
 
@@ -250,18 +251,13 @@ def _hooked_svc_init(self, *a, **kw):
 strata_server.Service.__init__ = _hooked_svc_init
 
 
-# Signal handlers for pre-suspend RAM cache flush & reclaim (SIGUSR1) and optional post-suspend restore (SIGUSR2).
-# Persistent SSD spill (--conversation-spill-persist) is managed natively by Strata's own LRU (--conversation-spill-mib);
-# no external NVMe janitor is run.
+# Signal handler for pre-suspend RAM cache flush & reclaim (SIGUSR1). The legacy /slots
+# save/restore path (slot_save_path + SIGUSR2 restore) is removed: persistent SSD spill
+# (--conversation-spill-persist) is managed natively by Strata's LRU (--conversation-spill-mib),
+# survives reboots, and the next start adopts it; no external NVMe janitor runs.
 def _handle_sigusr1(signum, frame):
     svc = getattr(strata_server, "_active_svc", None)
     if svc and svc.loaded():
-        if getattr(svc, "slot_save_path", None) and hasattr(svc, "slot_action"):
-            try:
-                code, _body = svc.slot_action("0", "save", "suspend-session.bin")
-                sys.stderr.write(f"[strata-launcher] SIGUSR1: session saved ({code})\n")
-            except Exception as e:
-                sys.stderr.write(f"[strata-launcher] SIGUSR1 save error: {e}\n")
         _clear_ram_cache("SIGUSR1")
         try:
             with open("/tmp/strata-reclaimed", "w") as f:
@@ -271,18 +267,9 @@ def _handle_sigusr1(signum, frame):
 
 
 def _handle_sigusr2(signum, frame):
-    svc = getattr(strata_server, "_active_svc", None)
-    if svc and getattr(svc, "slot_save_path", None) and hasattr(svc, "slot_action"):
-        save_path = os.path.join(svc.slot_save_path, "suspend-session.bin")
-        if not os.path.exists(save_path):
-            return
-        try:
-            if not svc.loaded():
-                svc.load()
-            code, _body = svc.slot_action("0", "restore", "suspend-session.bin")
-            sys.stderr.write(f"[strata-launcher] SIGUSR2: session restored ({code})\n")
-        except Exception as e:
-            sys.stderr.write(f"[strata-launcher] SIGUSR2 restore error: {e}\n")
+    # The sleep hook sends SIGUSR2 on resume. Keep it an explicit no-op so the default
+    # signal disposition (terminate) cannot kill the service; nothing needs restoring.
+    pass
 
 signal.signal(signal.SIGUSR1, _handle_sigusr1)
 signal.signal(signal.SIGUSR2, _handle_sigusr2)

@@ -44,7 +44,7 @@ Options:
   --runs N      Bench runs per cell (default 3)
   --cells N     Cells per arm, first discarded as warm-up (default 2)
   --bench-args  Extra omp bench args, e.g. "--detailed --par 4 --runs 2" (C1 load)
-  --workload    bench (default) | parklab (Oracle D; arms notier|tier|tier-prefix|tier-par2; --cells = repeats)
+  --workload    bench (default) | parklab (Oracle D; arms notier|tier|tier-prefix|tier-par2; --cells = repeats) | mix (mixed concurrent burst; arms base|mix-p2)
   --park-args   Extra park-lab args, e.g. "--k 9" — K must exceed the 8 cache slots to force eviction
   --check       Verify preconditions and print the plan, then exit
   -h, --help    Show this message
@@ -120,6 +120,12 @@ arm_keys() {
     gr-rdna) echo "STRATA_GR_RDNA=1" ;;
     hip-fast-dec) echo "STRATA_HIP_FAST_DEC=1" ;;
     dot-x4) echo "STRATA_DOT_X4=1" ;;
+    # Session 7 (v0.2.23): upstream default DOT_X4 ON from >=2 tok/expert-call; OFF arm tests #6552 DDR4 drag
+    dot-x4-off) echo "STRATA_DOT_X4=0" ;;
+    # Session 7 (v0.2.23): #7089 fast-drive lend-reserve halving — opt-in, watch MemAvailable/swap
+    lendres50) echo "STRATA_SPLIT_LEND_RESERVE=50" ;;
+    # Session 7 (v0.2.23): parallel burst profile — 7 concurrent streams via strata-mix-burst.py
+    mix-p2) echo "LCHAT_STRATA_PARALLEL=2 LCHAT_STRATA_BATCH_MTP_FUSED=1" ;;
     pool-dep0) echo "STRATA_POOL_DEP=0" ;;
     pf-iq2s) echo "STRATA_PF_FUSED_IQ2S=1" ;;
     # Oracle D (park-lab) arms: the config is per mechanism, the park arm is per request shape
@@ -319,6 +325,22 @@ for arm in ${arms//,/ }; do
         pc="$(grep -aoE 'reuse[^,;]{0,40}|TTFT[^,;]{0,30}|gate[^,;]{0,30}' "${out_dir}/raw/park-${arm}.txt" | tail -4 | tr '\n' ' ' || true)"
         printf '%s\t%s\t%s\t%s\t-\t%s\n' "$arm" "$cells" "$summary" "${pc:-see raw}" "parklab-${pa}" >>"$tsv"
         echo "    ${pc:-see raw/park-${arm}.txt}"
+        stop_engine "$launcher_pid"
+        continue
+    fi
+
+    if [[ "$workload" == "mix" ]]; then
+        for ((c = 1; c <= cells; c++)); do
+            mixout="${out_dir}/raw/mix-${arm}-cell${c}.json"
+            echo "  mix burst cell ${c}/${cells} (1x53.9K omp + 2x8K side + 4x1K lifeos) ..."
+            python3 "${SCRIPT_DIR}/strata-mix-burst.py" --base-url "${ENDPOINT}/v1" --out "$mixout" \
+                --seed-offset $((c * 100)) \
+                >"${out_dir}/raw/mix-${arm}-cell${c}.txt" 2>&1 || true
+            agg="$(jq -r '.agg_out_tok_s' "$mixout" 2>/dev/null || echo '?')"
+            floor="$(jq -r '.solo_floor_tok_s' "$mixout" 2>/dev/null || echo '?')"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$arm" "$c" "$summary" "mix" "agg=${agg}" "solo_floor=${floor}" >>"$tsv"
+            printf '    agg: %s tok/s | solo floor: %s tok/s\n' "$agg" "$floor"
+        done
         stop_engine "$launcher_pid"
         continue
     fi

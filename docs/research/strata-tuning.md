@@ -3,8 +3,8 @@
 **Host:** `power` (`Gigabyte B550 AORUS ELITE AX V2`, BIOS `F19d`, Manjaro Linux `7.2.14`)  
 **Hardware:** AMD Ryzen 7 PRO 5750G (8C/16T, AVX-2, PCIe 3.0 limit) + 128 GiB DDR4-2666 ECC (`117.76 GiB` `MemTotal`) + ASRock AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB VRAM)  
 **Model:** `Qwen3.8-Flash-Next` (`Swift-1.5 GSQ-RCO IQ3_S` + BF16 `mmproj` + bilingual `mtp/rt`)  
-**Current Stack:** `strata-engine-git-hip 0.2.21.1.r0.g2af30cc-1` (engine `0.1.67`, Control `0.1.68`, ROCm `7.2.4`, `hipblaslt 7.2.4-1`)  
-**Updated:** 2026-11-25
+**Current Stack:** `strata-engine-git-hip 0.2.23.r0.g4560d03-1` (engine `0.1.69`, Control/strata-inkling `0.1.70`) — **installed 2026-11-28**, production cutover from `0.2.21.1.r0.g2af30cc-1` complete, zero env pins adopted (see §10.6)  
+**Updated:** 2026-11-28
 
 ---
 
@@ -19,7 +19,7 @@
 | **System RAM** | 128 GiB (`4 × 32 GiB` Micron DDR4-3200 ECC 2R) | Runs at **2666 MT/s** (4-DIMM 2R JEDEC); ECC active (`edac mc0`, 0 errors) |
 | **Visible Linux RAM** | **`117.76 GiB`** (`123,480,708 kB`) | 128 GiB − 8 GiB iGPU UMA − 2.24 GiB kernel/ACPI/E820 (was `109.89 GiB` at 16 GiB UMA) |
 | **Swap / ZRAM** | `/dev/zram0`: 32 GiB (`zstd`, prio 100) | `vm.swappiness=100`, `vm.page-cluster=0`, `zswap=Y` (`max_pool_percent=20`); no disk swap |
-| **Discrete GPU (`03:00.0`)** | ASRock RX 7900 XTX (`Navi 31` / `gfx1100`) | `24,560 MiB` VRAM, `32 GiB` BAR0, `60,293 MiB` GTT; CPU root port **PCIe 3.0 ×16** (~12–15 GB/s) |
+| **Discrete GPU (`03:00.0`)** | ASRock RX 7900 XTX (`Navi 31` / `gfx1100`) | `24,560 MiB` VRAM, `32 GiB` BAR0, `60,293 MiB` GTT; CPU root port **PCIe 3.0 ×16** (~12–15 GB/s). A second RDNA2 card (`gfx1030`) exists for this rig but is **currently not installed**; the package builds both targets (`gfx1030;gfx1100`), and both are valid tuning scopes — RDNA2-path results (inkling tiled GEMM/MoE, FP8-KV rules) apply when it returns. |
 | **Integrated GPU (`0a:00.0`)** | AMD Radeon Graphics (`Cezanne` / `gfx90c`) | **8,192 MiB** UMA carveout (~1.84 GiB active); drives GNOME/Wayland desktop (isolates 7900 XTX VRAM). Can lower UMA to 2–4 GiB for +4–6 GiB host RAM. |
 | **OS Storage (`rpool`)** | 2 × Samsung 980 PRO 1 TB (`enczfs` mirror) | **PCIe 3.0 ×4** (~3.2–3.5 GB/s raw). Dedicated KV spill dataset **`rpool/data/user-cache`** (`/home/wuxxin/.cache/user-cache`, `compression=off`, `sync=disabled`, `recordsize=1M`, `primarycache=metadata`, `secondarycache=none`, `com.sun:auto-snapshot=false`). |
 | **Model Storage (`dpool`)** | 2 × Samsung 870 QVO 8 TB (SATA mirror, ~500 MB/s) | Hosts `/data/public/machine-learning` (ZFS `ro`); `atime=off`, `logbias=throughput`, NVMe `logs` mirror, 116 GiB NVMe L2ARC (`nvme*p4` via `by-id`). |
@@ -53,7 +53,7 @@
 
 ---
 
-## 2. Current Production Configuration (`v0.2.21.1` / Engine `0.1.67`)
+## 2. Current Production Configuration (`v0.2.23` / Engine `0.1.69`)
 
 Canonical source: [local-chat-strata.sh](file:///home/wuxxin/agent-shared/code/mypai/submodules/agents-shared/assistants/local-chat-strata.sh) & [strata-launcher.py](file:///home/wuxxin/agent-shared/code/mypai/submodules/agents-shared/scripts/strata-launcher.py).
 
@@ -92,6 +92,8 @@ Canonical source: [local-chat-strata.sh](file:///home/wuxxin/agent-shared/code/m
 | **Evicted 140K Main Return** | 53.8 s cold prefill | 53.8 s cold prefill | 463 ms manual `/slots` | **2.3 s** (213 ms SSD restore) | **Persists across restarts** (`344.8 ms` flush) | **~23× faster** |
 | **Pinned Host RAM Floor** | 75.85 GiB | 75.85 GiB | **73.66 GiB** (`--kv-grow`) | 73.66 GiB | **73.66 GiB** (0 B swap) | **−2.19 GiB** |
 | **VRAM Headroom** | 170 MiB (OOM risk) | 636 MiB | 670–702 MiB | ≥576 MiB reserve | **≥576 MiB reserve** | Zero OOM |
+
+*Session 7 (`0.2.23`, Nov 28): decode **75.4** med, 22K prefill **2,705 tok/s**, park 84–91 ms, spill **1.02 ms/MiB** — parity, zero pins adopted (§10.6).*
 
 ---
 
@@ -177,3 +179,83 @@ Upgraded `strata-engine-git-hip` `0.2.16.r4.g58ee322-1 → 0.2.21.1.r0.g2af30cc-
 **Notes from Session 6:**
 - **`STRATA_DOT_X4=1` & `STRATA_POOL_DEP=0`:** Left at upstream defaults (`DOT_X4` off per `#6552` DRAM-bound regression; `POOL_DEP=1` on per −2.9% window win). Direct back-to-back battery restarts occasionally hit a ROCm 7.2.4 KFD VMM page fault at `generate.cpp:7759` (`session_zero()`), independent of CPU-pool flags; production is unaffected (`LCHAT_STRATA_IDLE_UNLOAD=0` + systemd `RestartSec=30s`).
 - **`run-local-benchmark.py`:** Now auto-detects Strata (`--chat-backend auto|strata|llama`) and dispatches to `local-chat-strata.sh` with `--url` (for `--use-router`) and `--context`.
+
+---
+
+## 10. Session 7 (`0.2.23` pre-cutover, Nov 28): Default Flips, Free Wins vs Opt-Ins, Round 7 Plan
+
+Package `strata-engine-git-hip 0.2.23.r0.g4560d03-1` built and verified (see [PKG-CHANGELOG.md](../../../aur-packages/strata-engine-git-hip/PKG-CHANGELOG.md)); consumer digest in [CHANGELOG.md](../../../aur-packages/strata-engine-git-hip/CHANGELOG.md). This section records what changes **if we install and do nothing**, what is opt-in, and the Round 7 cells.
+
+### 10.1 What installing alone changes (no config edits)
+
+| Item | Effect on this host without touching `.sh` | Speed / Memory impact |
+|---|---|---|
+| `STRATA_DOT_X4` default flip (`#7075`) — 4-row dot kernels ON from ≥2 tokens/expert-call on CPU experts | **The only production-path change.** Our expert pool (46.8 GiB arena, 7 pinned workers) decode path switches kernel series; Session 6 measured the opt-in version as DRAM-bound regression (`#6552`) on DDR4-2666 — upstream re-tuned the policy since (`#7075` gates it by token count), so measure, don't assume | Speed: CPU-expert decode rows (risk ±); Memory: none. Gate: Oracle A arm B = `STRATA_DOT_X4=0` |
+| Greedy-under-MTP scoped to Qwen3.6 (`#7070`) | Inert — service pins sampling in the config JSON; only raw clients omitting sampling would change output style | None for our path |
+| Engine READY-wait moves with engine progress (`#7060`) | Free reliability: 84 GB model load on slow disk no longer cut off at 15 min | None (startup robustness) |
+| `/v1/responses` keep-alive during long custom tool calls (`#7132`), tool-result keeps its call name (`#7051`), crash-not-blamed-on-RAM (`#7245`), `strata launch` keypress freeze (`#7183`) | Free serve/tool-calling fixes for agents on `:20080` | None (stream stalls removed where they applied) |
+| Conversation-cache RAM-growth option (`#7044`) | Inert — we pin `--conversation-cache-mib 16384`; the grow-with-RAM default only applies to configs that leave it unset | None |
+| `.strata` v1.1 16 KiB-aligned layout readers | N/A — production model is GGUF shards; matters when new `.strata` releases are downloaded | None |
+| Inkling engine 0.1.70 (DFlash 2 HIP RDNA2/3 port, RDNA2 tiled GEMM default ON +22% / MoE opt-in +3% prefill, native IQ2/IQ3 GGUF expert decode) | Ships in package; **not served** — Flash-Next MTP setup untouched. The RDNA2 wins are the `gfx1030` card's path (valid tuning scope once installed); on `gfx1100` inkling also gains RDNA3 paths | None for production; large prefill gains if Inkling-2-Mini is ever served |
+| Thinking-budget caps (`#7133`) / model-card sampling defaults (`#7092`) | Inkling-only; no Flash-Next effect | None |
+
+### 10.2 Opt-ins available (not enabled)
+
+- `STRATA_SPLIT_LEND_RESERVE` (`#7089`): half lend-reservation on a fast drive claims ~9% decode back — rpool NVMe (~3.2 GB/s) plausibly qualifies; Round 7 cell via Oracle A. Memory: lends more of the RAM pool to in-flight expert transfers; pinned floor unchanged.
+- Inkling `--draft dflash2` + sidecar `strata-dflash2-q1` (551 MB, HF-pinned, residency-first load): only if we serve Inkling-2-Mini — RDNA3 drafter support is new (`60aedcda9`).
+- Inkling `--turbo` / `--turbo-max` tail-skip presets (`STRATA_INK_TAIL_SKIP`) and `--tail-kl`: inkling-only speed knobs.
+- Custom builds (own `.gguf`/`.strata` under their own name via Control/TUI): headless service unaffected; handy for one-off model tests without touching serve config.
+- RDNA2 opt-ins (`STRATA_HIP_RDNA2_MOE=1`, KV-FP8 rules): inkling on the gfx1030 card once installed; not relevant to Flash-Next on gfx1100.
+
+### 10.3 Launcher / service plumbing verdict at v0.2.23
+
+`scripts/strata-launcher.py`: **no modifications needed for v0.2.23** (verified against source: `CLEAR_CACHE` write + 30 s response read matches the spill-then-clear patch contract (`CLEARED <n>`); readiness/READY handling lives server-side (`#7060`) — nothing to adjust). The legacy `/slots` save-on-SIGUSR1 / restore-on-SIGUSR2 path (dead while `slot_save_path` is empty) was **removed** in this session: SIGUSR1 now only runs spill-then-clear + the reclaim barrier, and SIGUSR2 from the sleep hook stays registered as an explicit no-op so its default disposition cannot kill the service. `local-chat-strata.sh`: no required change; only conditional addition is `STRATA_DOT_X4=0`, gated on S7-R7-1 below (the `LCHAT_STRATA_SLOT_SAVE_PATH` knob remains as a documented, disabled escape hatch).
+
+### 10.4 Round 7 planned cells (post-install)
+
+| Test ID | Configuration | Measure | Verdict rule |
+|---|---|---|---|
+| `S7-C0` | Install, no config change; Oracle A ×3 + B ×6 warm | Decode median vs Session 6 base (`74.6`; GR_FUSED set `76.4`); prefill ≥ 2,650 tok/s | PASS = parity within noise → keep defaults, proceed to R7-1 |
+| `S7-R7-1-dotx4` | A/B: engine default (DOT_X4 ON) vs `STRATA_DOT_X4=0` | Oracle A decode median, 3 runs per arm | Winner becomes production; if OFF wins, pin it in `.sh` kernel flags + env template (`#6552` persists on DDR4-2666) |
+| `S7-R7-2-lendres` | `STRATA_SPLIT_LEND_RESERVE=50` vs default whole | Oracle A decode; watch `MemAvailable` (§1.3 headroom 16–19 GiB must hold) | Adopt only if ≥ +4% sustained and zero swap/ZRAM churn |
+| `S7-D-recheck` | SIGUSR1 pre-suspend flush + next-start adoption on the new build | Journal: `CLEARED <n>`, adopt line, flush ms | Parity with S6-SPILL (345 ms / 330 MiB scale) required |
+| `S7-C1` (only if Inkling served) | Inkling-2-Mini on gfx1100: DFlash 2 sidecar + default sets; RDNA2 cells deferred until the gfx1030 card is installed | Standalone runs, not production service | Informational; Flash-Next stays primary |
+
+**Keep unchanged:** `parallel=1`, MTP `spec=4 min-p 0.58` (C2 stands — the new DFlash 2 port is Inkling-only), prompt-F16 OFF on gfx1100, hipBLASLt table `100202`, arena-release 0, kv-grow.
+
+### 10.5 Round 7 addendum — parallel & total-output re-analysis (S7-P cells)
+
+Session 6 kept `parallel=2` OFF (`S6-MIX-p2`: solo decode collapse 19.8–41.0 tok/s, agg **40.56** vs p1 **48.71**, −804 VRAM slots, CPU-miss amplification across concurrent streams, MTP capped to 1 proposal/slot). Several upstream mechanisms that gate those exact failure modes have moved since: the ONE drafter on/off rule (residency-first at load, plain steps by context — `#402cd017e`, thresholds hybrid 2048 / resident sm<80 3072), batched MTP + QSA stream batching (`STRATA_BATCH_MTP_FUSED`, shipped 0.2.21.1 and first-tested in S6), per-key `api_keys` concurrency limits (`#5004`), and the serve stream fixes (`#7051`, `#7132`). The v0.2.22/23 window is mostly Inkling/CUDA, so expectations are modest — re-measure, don't assume. Total output (aggregate tok/s over a multi-agent burst) is the target metric; single-stream latency stays protected by keeping p=1 as the service default and treating parallel as an opt-in profile.
+
+| Test ID | Configuration | Measure | Verdict rule |
+|---|---|---|---|
+| `S7-P0` | p=1 anchor: same MIX burst as S6-MIX-p1 (53.9K `omp` + 2×8K side + 4×1K lifeos) on v0.2.23 | agg tok/s, queue TTFT, solo floor | Anchor vs S6's 48.71 / 2,747 prefill; any engine-level delta first shows here |
+| `S7-P2` | p=2 + `LCHAT_STRATA_BATCH_MTP_FUSED=1`, same burst | agg, warm solo decode floor, VRAM slots (expect ~−800), MTP proposals/slot in log | Adopt parallel as a **burst profile** only if agg ≥ ~55 (+13% vs P0) and warm solo ≥ 55; verify the drafter-rule no longer collapses batched streams to plain steps at our context sizes |
+| `S7-P2-swaps` | Winner of P2 + `--adapt-swaps 200` (and decay sweep if needed) — S6's bottleneck was CPU-miss amplification across concurrent streams; GEN-05 tested swaps=200 only at p=1 | agg, arena NVMe churn (must stay zero), ZRAM swap (must stay 0 B) | Adopt alongside P2 only; the 46.8 GiB arena stays pinned (`STRATA_ARENA_RELEASE=0` non-negotiable) |
+| `S7-P-cache` | At winning parallel: `--prompt-cache 6→8`, conv slots/mib sizing for concurrent parked streams (we pin mib, so #7044 growth is inert; raising it is our call) | burst queue TTFT, park hit rate, `MemAvailable` ≥ §1.3 floor (16–19 GiB) with `min-free 6144` guard intact | Only if P2 adopted; RAM tier must not push headroom under 16 GiB — S3 suspend math (§7) depends on it |
+| `S7-P-slotres` | At p=2: `STRATA_SLOT_RAM_RESERVE_GIB=8 → 6` vs VRAM slot loss, and `--vram-reserve-mib` margin for graph capture | recovered slots, MTP round-capture OOM check (S4 lesson) | Only if P2 adopted; never below the reserve that kept zero-OOM since Round 1 |
+
+**Operational notes:**
+- All DFlash2 files that the Strata loader would auto-load for Flash-Next are provisioned by `scripts/local-download.sh`: `--strata-dflash2` (also included in `--strata-additional/-aux`) downloads the Qwen3.8-Flash-Next DFlash2 drafter and builds its q4_0 pack under `<models>/strata/swift15_iq3s/dflash2/` — exactly the directory the launcher auto-discovers when `LCHAT_STRATA_DRAFT_MODEL=""`. So any drafting A/B (C2-style re-tests, p=2 drafter checks) has its files on disk already; no manual downloads needed.
+- Parallel switching goes through the env file, not process environment — `load_env()` sources `-env` LAST (documented pitfall: a `LCHAT_STRATA_PARALLEL=2` export silently did nothing until written to the file). A burst profile = swap `~/.config/systemd/user/local-chat-strata.env` (or an override copy) + restart; costs one model load (~1 min warm-up, discard first 10 min per §3).
+- Re-analysis candidates outside parallel: re-sweep `--adapt-swaps` at p=1 on the new CPU-expert default (DOT_X4 interacts with pool behavior — run after S7-R7-1), and re-check `prompt-cache-every` only if a future window changes checkpoint grid costs (PAR-01 stays discarded for now).
+- Keep as settled: parallel=1 service default, MTP spec/min-p set, prompt-F16 OFF, hipBLASLt table.
+
+### 10.6 Session 7 battery results (live, 2026-11-28, v0.2.23 in production)
+
+Run inside the sandbox (user bus absent): `local-chat-strata.sh install --no-start` regenerates the env/launcher from repo defaults; `benchmarks/strata-env-battery.sh` owns the engine lifecycle per arm and restores the env file on exit. Isolation: `OMP_BRIDGE_SETTINGS=/dev/null`, `PI_CODING_AGENT_DIR=omp/agent`. Artifacts under `scratch/benchmark-results/2026-11-28-*`.
+
+| Cell | Arm A | Arm B | Result | Verdict |
+|---|---|---|---|---|
+| `S7-C0` | Oracle A ×3 warm (9 samples) | Oracle B ×6 (22K) | Decode medians `73.5 / 77.5 / 75.4` → **75.4** overall; prefill **2,705.6 / 2,703.0 tok/s** (`8.21 s`) | **PASS** — parity with S6 (`74.6` base / `76.4` fused), prefill above gate. No engine-level delta across the cutover. |
+| `S7-R7-1-dotx4` | base = `DOT_X4` ON (upstream default) → `75.2/76.1/76.3/75.1/75.1/79.7`, med **75.65** | `STRATA_DOT_X4=0` → `71.6/76.1/77.4/73.5/76.1/76.8`, med **76.1** | Δ **+0.6% OFF** — inside ±1.5 run noise | **Keep upstream default ON, no pin.** `#6552` DRAM drag does not reproduce under the ≥2 tok/expert-call gate. |
+| `S7-R7-2-lendres` | base → `75.8/76.0/77.1/77.8/78.0/79.2`, med **77.45** | `STRATA_SPLIT_LEND_RESERVE=50` → `74.1/74.4/74.7/74.5/76.0/79.4`, med **74.6** | Δ **−3.7%** | **REJECT** — `#7089`'s fast-drive gain does not materialize on `rpool` NVMe. |
+| `S7-D-recheck` | 9 parked convs (8 slots) → `SIGUSR1` | restart adoption | Parked 8 × 6,654 tok (2,430 MiB); per-conv spill **279.5–287.7 ms**; `CLEARED 8`; restart adopted **8 convs / 2,430 MiB** | **PASS** — 2,471 ms wall for 2,430 MiB ≈ **1.02 ms/MiB**, exact parity with S6 (344.8 ms/330 MiB = 1.05) at 8× volume. |
+| `S7-P0` / `S7-P2` | `parallel=1` (cold 53.9K-word burst, `benchmarks/strata-mix-burst.py`) → agg **32.97 / 31.13** | `parallel=2` + `BATCH_MTP_FUSED=1` → agg **30.46 / 30.0** | p2 **−3 to −5%**; warm-prefix variant: p1 `70.35/75.98` vs p2 `72.78/70.11`; small-stream queue start 15.5–16.1 s at both | **KEEP OFF** — confirms S6: no total-output gain, queue starts later. |
+
+**Methodology caveats (recorded so the numbers are not over-read):**
+- The reconstructed mix harness is *not* S6-identical: 53,900 words tokenize to **64,444** tokens (S6: 53.9K tokens), `omp` finishes early (`stop` at ~1,270/1,600) so total-out is ~1,680 vs 2,008, and p1 admission serializes the small streams' tails. Absolute agg is therefore **not** comparable to S6's 48.71 — only arm-vs-arm within this session is. The original S6 harness was ad-hoc and never saved; `strata-mix-burst.py` + `--workload mix` are now the tracked reproductions.
+- Prompt-cache contaminates same-seed bursts: cells 2+ with identical prompts measure warm-prefix throughput (`omp` at 76.7 tok/s over 20.9 s — impossible with a cold 64K prefill). `--seed-offset` per cell defeats it; both runs are archived (`-p-mix` warm, `-p-mix-cold` cold).
+- Memory evidence during loads: `SwapFree` flat at **30.7 GiB** (zero swap churn) but `MemAvailable` dipped to **15.6–16.1 GiB** (marginally under the 16 GiB floor of §1.3); ZRAM carried 1.3 GiB pre-existing before any run.
+
+**Net adoption:** nothing to pin — cutover is a straight upgrade. `local-chat-strata.sh` unchanged; `benchmarks/strata-env-battery.sh` gained arms `dot-x4-off`, `lendres50`, `mix-p2` and `--workload mix`.
