@@ -4,6 +4,8 @@
 
 By default, it runs the application inside a native **systemd user transient service (`systemd-run`)** for cgroups confinement, resource limiting, and systemd security controls. If systemd is not reachable or if configured to do so, it falls back to a **Bubblewrap (`bwrap`)** sandbox.
 
+In addition it can run the same transient service setup as named systemd service.
+
 ---
 
 ## Features
