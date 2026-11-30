@@ -1,6 +1,6 @@
 # LLM Caching Optimization Benchmarks
 
-**Benchmark Run Time:** `2026-11-25 01:32:51`
+**Benchmark Run Time:** `2026-11-28 18:31:38`
 
 ## Local Inference Services Benchmarks
 
@@ -17,7 +17,7 @@ We ran local benchmarks for text embedding, text-to-speech (TTS), speech-to-text
 | [**VULKAN-VULKAN1**](#vulkan-vulkan1-configuration-details) | chat_vulkan-Vulkan1 | Vulkan1 | Layers: 999 | 17804.84 ms | 1744.19 t/s | 142.95 ms | 141.65 t/s | **107.04 t/s** | 0.00 ms | 0.00 t/s | 17894.6 MB | 63.8 MB |
 | [**CPU**](#cpu-configuration-details) | chat_cpu | none | Layers: 0 (Context: 5%) | 41745.44 ms | 35.62 t/s | 576.59 ms | 16.04 t/s | 12.01 t/s | 0.00 ms | 0.00 t/s | 0.1 MB | 63.1 MB |
 | [**CPU-BLAS**](#cpu-blas-configuration-details) | chat_cpu-blas | BLAS | Layers: 0 (Context: 5%) | 41882.37 ms | 35.50 t/s | 582.41 ms | 16.89 t/s | 12.00 t/s | 0.00 ms | 0.00 t/s | 0.1 MB | 63.4 MB |
-| [**RUNNING**](#running-configuration-details) | chat_running | running on host | unknown | 11442.28 ms | **2713.88 t/s** | 195.57 ms | 86.87 t/s | 80.91 t/s | 0.00 ms | 0.00 t/s | -n.a.- | -n.a.- |
+| [**RUNNING**](#running-configuration-details) | chat_running | running on host | unknown | 11503.72 ms | **2699.39 t/s** | 185.57 ms | 101.37 t/s | 82.19 t/s | 0.00 ms | 0.00 t/s | -n.a.- | -n.a.- |
 
 #### Text Embedding (`local-embedding`)
 | Configuration | Test Name | GPU | Special Setting | Embedding Throughput | Embedding Latency (Avg) | Embedding GPU Mem | Embedding CPU Mem |
@@ -1859,7 +1859,7 @@ We ran local benchmarks for text embedding, text-to-speech (TTS), speech-to-text
 - **Execution Target:** `RUNNING`
 - **GPU Memory Used:** -n.a.-
 - **CPU Memory Used:** -n.a.-
-- **Benchmark Running Time:** 25.23 s
+- **Benchmark Running Time:** 25.14 s
 - **Active Environment Settings:**
   - `HSA_USERPTR_FOR_PAGED_MEM="1"`
   - `LCHAT_STRATA_ADAPT_ASYNC="1"`
@@ -1980,15 +1980,15 @@ We ran local benchmarks for text embedding, text-to-speech (TTS), speech-to-text
 - **Errors Count:** 0
 - **Package Version:** `1.0.0-dev (build 12554, commit 7fce5439fe)`
 - **Warmup (Phase 0):**
-  - TTFT (Prefill):       195.57 ms
-  - Prefill Speed:        97.15 tokens/sec
-  - Generation Speed:     86.87 tokens/sec
+  - TTFT (Prefill):       185.57 ms
+  - Prefill Speed:        102.39 tokens/sec
+  - Generation Speed:     101.37 tokens/sec
 - **Generation (Phase 2):**
   - Avg Completion Tokens: 1024.0
-  - Avg TTFT (Prefill):   11442.28 ms
-  - Avg Prefill Speed:    2713.88 tokens/sec
-  - Avg Generation Speed: 80.91 tokens/sec
-  - Avg Decode Time:      12.66 s
+  - Avg TTFT (Prefill):   11503.72 ms
+  - Avg Prefill Speed:    2699.39 tokens/sec
+  - Avg Generation Speed: 82.19 tokens/sec
+  - Avg Decode Time:      12.46 s
 - **Vision Description (Phase 4):**
   - Avg TTFT (Prefill):   0.00 ms
   - Avg Generation Speed: 0.00 tokens/sec
