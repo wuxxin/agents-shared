@@ -1,5 +1,39 @@
 # Generalized Sandbox & systemd Transient Launcher
 
+## For Agents: Session Self-Check (read this first)
+
+One command tells you where you are:
+
+```bash
+echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-}"
+```
+
+- **Set** → you run inside sandbox `<name>`, engine `systemd` (transient unit) or `bwrap`. `$HOME` IS the persistent sandbox home (host path `~/.local/sandbox/<name>`): host `~/.config` and `~/.local` are invisible. Workspace: `~/agent-private/<name>`; shared mounts land at `$HOME/agent-shared`, `/data/download` (`LAUNCHER_EXTRA_MOUNTS`).
+- **Unset** → plain host shell, no sandbox restrictions apply to you.
+
+Identify the session mode from the emoji suffix of `$SANDBOX_NAME`:
+
+| Suffix | Started by | Grants beyond a default session |
+| :--- | :--- | :--- |
+| (none) | `exec` / `run` / `shell` | hardened defaults |
+| 🟣 | `hotshell <app>` | `systemctl --user`, DBus, SSH agent, rootless Podman, nested `bwrap`, KVM, KeePassXC socket |
+| ⚡ | `hotshell --sudo` | `sudo` / `pkexec` → host PID 1 via Polkit (desktop password dialog) |
+| 🎨 | `guishell` or `--gui` | Wayland/X11, audio, DRI/GPU, IPC |
+| 🚨 | `hotshell --all-access` | host `$HOME` read/write at `~/real_home`, host `/run/user/<id>` (containment intentionally bypassed) |
+
+Can / cannot in a sandboxed session:
+
+- **Filesystem**: write only inside `$HOME` and mounted workspaces. Host files are writable *only* under 🚨 (`~/real_home`).
+- **`sudo`/`pkexec`**: exit 1 (fail-closed) unless ⚡. In-container setuid is kernel-blocked; escalation runs a host transient unit, so it prompts on the desktop — never assume passwordless root, and never retry in a loop.
+- **`systemctl --user` start/stop/restart**: not in default sessions (`DISABLE_SYSTEMD=true`, no user daemon socket); available under 🟣/🎨. Manage services from the host with `sandbox-ctl status|logs <app>`. Introspect state inside any sandbox via `journalctl --user`, `ps`, `/proc`, `pgrep`.
+- **Git over SSH**: works by default (`SSH_AUTH_SOCK` forwarded).
+- **GUI/audio/GPU**: off in default and plain hotshell; needs 🎨. Polkit password dialogs do *not* need it.
+- **Nested containers**: `bwrap` works out of the box; `podman` talks to the host rootless socket under 🟣 (no device nodes, no capability relaxations).
+
+Full behaviour, config keys and engine differences follow below.
+
+---
+
 `sandbox-ctl` is a flexible, generalized wrapper for running any command-line or graphical binary inside a hardened container or namespace sandbox on Linux. 
 
 By default, it runs the application inside a native **systemd user transient service (`systemd-run`)** for cgroups confinement, resource limiting, and systemd security controls. If systemd is not reachable or if configured to do so, it falls back to a **Bubblewrap (`bwrap`)** sandbox.
@@ -10,11 +44,12 @@ In addition it can run the same transient service setup as named systemd service
 
 ## Features
 
-- **Persistent Relocated HOME and protected /run/user/**: Maps the persistent sandbox home directory (`$HOME/.local/sandbox/<app_name>`) as the user's real `$HOME` inside the sandbox across all execution modes (`exec`, `run`, `shell`, `service`, and install/uninstall hooks). The application cannot see or access `.local/sandbox/<app_name>` from the inside because `$HOME` IS the persistent sandbox directory.
-- **Dual Calling Modes**: Supports being called directly as a manager/orchestrator or called transparently as a symlink named after the target application.
+- **Persistent Relocated HOME and protected /run/user/**: Maps the persistent sandbox home directory (`$HOME/.local/sandbox/<app_name>`) as the user's real `$HOME` inside the sandbox across all execution modes (`exec`, `run`, `shell`, `service`, and install/uninstall hooks). The application cannot see or access real `~/.local` or `~/.config` because `$HOME` IS the persistent sandbox directory.
+- **Dual Direct Calling Modes**: Supports being called directly as a manager/orchestrator or called transparently as a symlink named after the target application.
 - **Configurable Environment File**: Automatically sources and exports variables from `~/.config/systemd/user/<app_name>.env` before execution.
 - **Dual Execution Engines**: Supports systemd transient service execution (`systemd-run`), Bubblewrap confinement (`bwrap`), or automatic engine detection and fallback.
 - **Sandboxed Hook Execution**: Executes `LAUNCHER_INSTALL_CMDS` and `LAUNCHER_UNINSTALL_CMDS` inside the sandbox environment so package managers (`bun`, `uv`, `npm`) install strictly inside the isolated sandbox home.
+- **Named systemd Service**: The same sandboxed unit configuration can be installed as a persistent, named systemd user service (`<app_name>.service`) with restart supervision, sidecar processes, journal logging and login autostart. See [Named systemd Service](#named-systemd-service).
 - **Graphic, Audio & IPC Controls**: Securely forwards X11, Wayland, Pipewire, PulseAudio, DBus, and systemd user daemon sockets into systemd and bubblewrap environments.
 - **SSH Agent Forwarding**: Forwards the host's `SSH_AUTH_SOCK` socket for Git operations.
 - **Generic GUI / Desktop Lifecycle**: Automatically creates standard desktop entries (`.desktop` files) and menus for graphical applications during installation.
@@ -124,6 +159,37 @@ Sets up:
 - copies your host's `~/.gitconfig` into the sandbox home to preserve your Git identity (unless `--no-git-config` is supplied).
 - **Sandboxed Install Hooks**: Executes all commands listed in `LAUNCHER_INSTALL_CMDS` sequentially **inside the sandbox**. Commands execute from first to last (logging warnings if an individual command fails) seeing only the sandboxed filesystem and environment.
 - Use `--no-start` to register files without automatically enabling/starting the service (if `LAUNCHER_SERVICE_ENABLED=true` is configured).
+
+### Named systemd Service
+
+Beyond ephemeral `systemd-run` transient units, `sandbox-ctl` installs a persistent named unit for long-running applications:
+
+```
+~/.config/systemd/user/<app_name>.service   # generated by install and on every edit
+~/.config/systemd/user/<app_name>.env       # sourced via EnvironmentFile=-%h/...
+```
+
+- **Same confinement as transient units**: the unit body carries the identical sandbox property set (bind mounts, `Environment=`, hardening flags) built for the systemd engine, run from the workspace directory (`~/agent-private/<app_name>`), with `WantedBy=default.target`.
+- **Main process**: `ExecStart` = `LAUNCHER_SERVICE_CMD` + `LAUNCHER_SERVICE_ARGS` (default `sleep 10`).
+- **Sidecars**: `LAUNCHER_SIDECARS="main-gateway indexer"` lists extra processes started beside the main command inside one unit. Per sidecar (`<NAME>` = entry uppercased, `-`/`.` → `_`) override with `LAUNCHER_SIDECAR_<NAME>_CMD`, `_ARGS`, `_ENV_REMOVE` (space-separated keys dropped via `env -u`), `_ENV_OVERRIDE` (`KEY=VALUE`). The wrapper spawns all of them, kills main + sidecars on exit (`trap … EXIT`), and exits when the first one dies (`wait -n`) so systemd restarts the group.
+- **Supervision**: `Restart=always` with backoff (60 s → 300 s over 5 steps), rate-limited by `StartLimitIntervalSec=40`/`StartLimitBurst=4`; `KillMode=mixed`, `SIGTERM`, `TimeoutStopSec=30`.
+- **Logging**: stdout/stderr to the user journal under `SyslogIdentifier=<app_name>`; read with `sandbox-ctl logs <app_name> [journalctl args…]`.
+- **GUI in a static unit**: `LAUNCHER_SERVICE_GUI=true` embeds fixed Wayland/X11 sockets (`wayland-0`, `/tmp/.X11-unix`, `DISPLAY`) in the unit; per-session `.mutter-Xwaylandauth.*` files can never be embedded statically.
+- **Lifecycle**: `install` generates the unit, reloads systemd, and (when `LAUNCHER_SERVICE_ENABLED=true`) enables + starts it — `--no-start` registers without starting. `edit` regenerates the unit and restarts an active service to apply env changes. Control with `start`, `stop`, `restart`, `status`, `enable` (login autostart), `disable`, `logs`; `uninstall` stops, disables and removes the unit file.
+
+```bash
+# Long-running gateway + sidecar inside one sandboxed unit
+cat >>~/.config/systemd/user/myapp.env <<'EOF'
+LAUNCHER_SERVICE_ENABLED="true"
+LAUNCHER_SERVICE_CMD="myapp"
+LAUNCHER_SERVICE_ARGS="gateway --foreground"
+LAUNCHER_SIDECARS="metrics-exporter"
+LAUNCHER_SIDECAR_METRICS_EXPORTER_CMD="metrics-exporter"
+LAUNCHER_SIDECAR_METRICS_EXPORTER_ENV_REMOVE="MYAPP_TOKEN"
+EOF
+sandbox-ctl edit myapp          # regenerate unit + restart service
+sandbox-ctl logs myapp --since 10m
+```
 
 ### `uninstall`
 
@@ -380,7 +446,7 @@ Sourcing this file automatically loads and exports variables into the sandbox en
   ```
 
 - **`LAUNCHER_SIDECARS`** (Default: `"sleep"`)
-  Space- or semicolon-separated list of background sidecar processes to monitor with the main service.
+  Space- or semicolon-separated list of background sidecar processes to monitor with the main service. Per-sidecar tuning via `LAUNCHER_SIDECAR_<NAME>_CMD`, `_ARGS`, `_ENV_REMOVE`, `_ENV_OVERRIDE` (`<NAME>` = entry uppercased, `-`/`.` → `_`). See [Named systemd Service](#named-systemd-service).
 
 - **`LAUNCHER_EXPORTS`** (Default: `()`)
   Bash array containing key-value environment variable exports (e.g. `'KEY=VALUE'`) injected into all execution modes.
