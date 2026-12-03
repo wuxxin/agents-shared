@@ -5,21 +5,21 @@
 One command tells you where you are:
 
 ```bash
-echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-}"
+echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-} caps=${SANDBOX_CAPS:-}"
 ```
 
-- **Set** → you run inside sandbox `<name>`, engine `systemd` (transient unit) or `bwrap`. `$HOME` IS the persistent sandbox home (host path `~/.local/sandbox/<name>`): host `~/.config` and `~/.local` are invisible. Workspace: `~/agent-private/<name>`; shared mounts land at `$HOME/agent-shared`, `/data/download` (`LAUNCHER_EXTRA_MOUNTS`).
+- **Set** → you run inside sandbox `<name>`, engine `systemd` (transient unit) or `bwrap`. `$HOME` IS the persistent sandbox home (host path `~/.local/sandbox/<name>`): host `~/.config` and `~/.local` are invisible. Workspace: `~/agent-private/<name>`; shared mounts land at `$HOME/agent-shared`, `/data/download` (`mounts.extra`).
 - **Unset** → plain host shell, no sandbox restrictions apply to you.
 
-Identify the session mode from the emoji suffix of `$SANDBOX_NAME`:
+Identify the session mode & grants directly from **`$SANDBOX_CAPS`** (comma-separated tokens, e.g. `shell,xdg_runtime,audio,hardware,pid_share,user_podman` or `hotshell,sudo,ssh_auth,dbus,systemd,...`), or from the visual emoji suffix of `$SANDBOX_NAME`:
 
 | Suffix | Started by | Grants beyond a default session |
 | :--- | :--- | :--- |
-| (none) | `exec` / `run` / `shell` | hardened defaults |
-| 🟣 | `hotshell <app>` | `systemctl --user`, DBus, SSH agent, rootless Podman, nested `bwrap`, KVM, KeePassXC socket |
-| ⚡ | `hotshell --sudo` | `sudo` / `pkexec` → host PID 1 via Polkit (desktop password dialog) |
-| 🎨 | `guishell` or `--gui` | Wayland/X11, audio, DRI/GPU, IPC |
-| 🚨 | `hotshell --all-access` | host `$HOME` read/write at `~/real_home`, host `/run/user/<id>` (containment intentionally bypassed) |
+| (none) | `run` / `shell` | hardened defaults |
+| 🟣 | `hotrun` / `hotshell` | `systemctl --user`, DBus, SSH agent, rootless Podman, nested `bwrap`, KVM, KeePassXC socket |
+| ⚡ | `hotrun --sudo` / `hotshell --sudo` | `sudo` / `pkexec` → host PID 1 via Polkit (desktop password dialog) |
+| 🎨 | `--gui` | Wayland/X11, audio, DRI/GPU, IPC |
+| 🚨 | `hotrun --all-access` / `hotshell --all-access` | host `$HOME` read/write at `~/real_home`, host `/run/user/<id>` (containment intentionally bypassed) |
 
 Can / cannot in a sandboxed session:
 
@@ -53,7 +53,7 @@ In addition it can run the same transient service setup as named systemd service
 - **Graphic, Audio & IPC Controls**: Securely forwards X11, Wayland, Pipewire, PulseAudio, DBus, and systemd user daemon sockets into systemd and bubblewrap environments.
 - **SSH Agent Forwarding**: Forwards the host's `SSH_AUTH_SOCK` socket for Git operations.
 - **Generic GUI / Desktop Lifecycle**: Automatically creates standard desktop entries (`.desktop` files) and menus for graphical applications during installation.
-- **Sandbox Environment Indicators**: Automatically injects `SANDBOX_NAME="<app_name>"`, `SANDBOX_ENGINE="<engine>"`, and `SANDBOX="<app_name>"` into all container sessions, making it easy for scripts, tools, and shell prompts (`zsh`, `bash`) to detect and display the active sandbox name.
+- **Sandbox Environment Indicators**: Automatically injects `SANDBOX_NAME="<app_name>"`, `SANDBOX_ENGINE="<engine>"`, `SANDBOX="<app_name>"`, and `SANDBOX_CAPS="<mode>,<flags...>"` (comma-separated session mode, `sudo`/`all_access`, and enabled capabilities) into all container sessions, making it easy for agents, scripts, and shell prompts (`zsh`, `bash`) to detect the active sandbox and its exact capabilities without parsing emojis.
 - **Nested Bubblewrap Support (Default)**: Runs nested `bwrap` containers inside the sandbox out of the box without any special flags or relaxed capabilities (`openat2(2)` unblocked via `RestrictSUIDSGID=no`).
 - **User Podman Integration**: Secure rootless Podman execution via host socket forwarding (`$XDG_RUNTIME_DIR/podman/podman.sock`) and automatic `containers.conf` configuration, retaining full defense-in-depth isolation without exposing host kernel devices or relaxing capability bounding.
 
@@ -68,24 +68,22 @@ The launcher supports two distinct calling modes:
 When executed directly as `sandbox-ctl` you must specify the subcommand and the target application. This is the mode used to install, uninstall, destroy, configure, or run shell/custom commands:
 
 ```bash
-# Setup sandbox, service files, symlink, and run sandboxed install hooks for opencode
+# Setup sandbox, service files, wrappers, and sandboxed install hooks for opencode
 sandbox-ctl install opencode
 
-# Run opencode inside the sandbox
-sandbox-ctl exec opencode
+# Run a binary inside the sandbox (matches wrapper entries & applies --profile if set)
+sandbox-ctl run [--profile <name>] [--gui] [--mount ...] [--secret ...] opencode <binary> [args...]
+
+# Run an elevated command inside the sandbox
+sandbox-ctl hotrun [--profile <name>] [--gui] [--sudo] [--all-access] [--mount ...] [--secret ...] opencode <binary> [args...]
 
 # Run an interactive login shell ($SHELL -l) in the opencode sandbox
-sandbox-ctl shell opencode
+sandbox-ctl shell [--profile <name>] [--gui] [--mount ...] [--secret ...] opencode
+
 # Run an elevated hot shell with SSH agent forwarding, DBus/systemd, KeePassXC browser socket enabled,
 # KVM access (if permitted), and SANDBOX_NAME="<app_name> 🟣"
 # Pass --gui for Wayland/GPU (🎨), --sudo for Polkit desktop root escalation (⚡), or --all-access (🚨)
-sandbox-ctl hotshell [--all-access] [--gui] [--sudo] opencode
-# Run an interactive GUI shell with Wayland, audio, USB hardware access,
-# DRI/GPU sharing, and SANDBOX_NAME="<app_name> 🎨"
-sandbox-ctl guishell opencode
-
-# Execute a custom command in the opencode sandbox
-sandbox-ctl run opencode ls -la
+sandbox-ctl hotshell [--profile <name>] [--gui] [--sudo] [--all-access] [--mount ...] [--secret ...] opencode
 
 # Open the environment configuration file for opencode
 sandbox-ctl edit opencode

@@ -1,2457 +1,2435 @@
-#!/usr/bin/env bash
-# Generalized Sandbox & systemd Transient Launcher
-# Confines arbitrary binaries using systemd user namespaces or bubblewrap.
-set -euo pipefail
+#!/usr/bin/env python3
+"""Generalized Sandbox & systemd Transient Launcher (Python 3 + PyYAML).
 
-# Constants
-LAUNCHER_NAME="sandbox-ctl"
+Confines arbitrary CLI and GUI binaries using systemd user transient units
+(systemd-run) or Bubblewrap (bwrap), with declarative YAML configuration,
+positive capability flags, extendable mounts/env/secrets, multi-binary stubs,
+multi-GUI desktop entries, an optional unsandboxed host isolated_helper, and
+in-memory KeePassXC secret injection via git-credential-keepassxc.
+"""
 
-# Default Configuration Constants
-DEFAULT_LAUNCHER_ENGINE="auto"
-DEFAULT_DISABLE_XDG_RUNTIME="false"
-DEFAULT_DISABLE_SSH_AUTH="false"
-DEFAULT_DISABLE_WAYLAND="false"
-DEFAULT_DISABLE_X11="false"
-DEFAULT_DISABLE_AUDIO="false"
-DEFAULT_DISABLE_DBUS="false"
-DEFAULT_DISABLE_SYSTEMD="true"
-DEFAULT_DISABLE_HARDWARE="false"
-DEFAULT_DISABLE_IPC_SHARE="true"
-DEFAULT_DISABLE_PID_SHARE="true"
-DEFAULT_DISABLE_KEEPASSXC_BROWSER_SOCKET="true"
-DEFAULT_DISABLE_USER_PODMAN="true"
-DEFAULT_LAUNCHER_PRIVATE_BASEPATH="$HOME/agent-private"
-DEFAULT_LAUNCHER_PRIVATE_MOUNTS=""
-DEFAULT_LAUNCHER_SANDBOX_MOUNTS=""
-DEFAULT_LAUNCHER_EXTRA_MOUNTS="$HOME/agent-shared:agent-shared /data/download:download"
-DEFAULT_LAUNCHER_GUI="false"
-DEFAULT_LAUNCHER_GUI_NAME=""
-DEFAULT_LAUNCHER_GUI_COMMENT="Sandboxed app"
-DEFAULT_LAUNCHER_GUI_ICON=""
-DEFAULT_LAUNCHER_GUI_CATEGORIES="Utility;"
-DEFAULT_LAUNCHER_GUI_TERMINAL="false"
-DEFAULT_LAUNCHER_APP_FLAGS=""
-DEFAULT_LAUNCHER_DEFAULT_ARGS=""
-DEFAULT_LAUNCHER_INIT_DEFAULT_PROJECT="false"
-# shellcheck disable=SC2034
-DEFAULT_LAUNCHER_INSTALL_CMDS=""
-# shellcheck disable=SC2034
-DEFAULT_LAUNCHER_UNINSTALL_CMDS=""
+from __future__ import annotations
 
-# Service & Sidecar Default Constants
-DEFAULT_LAUNCHER_SERVICE_ENABLED="false"
-DEFAULT_LAUNCHER_SERVICE_GUI="false"
-DEFAULT_LAUNCHER_SERVICE_CMD="sleep"
-DEFAULT_LAUNCHER_SERVICE_ARGS="10"
-DEFAULT_LAUNCHER_SIDECARS="sleep"
-DEFAULT_LAUNCHER_SIDECAR_SLEEP_CMD="sleep"
-DEFAULT_LAUNCHER_SIDECAR_SLEEP_ARGS="10"
+import copy
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
-# Global environment variable exports (array of KEY=VALUE strings)
-declare -g -a LAUNCHER_EXPORTS=()
+import yaml
 
-# Helper: Check if systemd user manager is reachable
-is_systemd_running() {
-    [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/private" ]
+LAUNCHER_NAME = "sandbox-ctl"
+DEFAULT_CAPABILITIES: dict[str, bool] = {
+    "xdg_runtime": True,
+    "ssh_auth": True,
+    "wayland": True,
+    "x11": True,
+    "audio": True,
+    "dbus": True,
+    "systemd": False,
+    "hardware": True,
+    "ipc_share": False,
+    "pid_share": False,
+    "keepassxc_browser_socket": False,
+    "user_podman": False,
+    "kvm": False,
 }
 
-resolve_path() {
-    local val="$1"
-    val="${val//%h/"$HOME"}"
-    val="${val//\$HOME/"$HOME"}"
-    if [[ "$val" =~ ^~ ]]; then
-        val="${val/#\~/"$HOME"}"
-    fi
-    echo "$val"
-}
 
-sanitize_var_name() {
-    local val="$1"
-    val="${val//-/_}"
-    val="${val//./_}"
-    val="${val^^}"
-    echo "$val"
-}
+def _yaml_load(text: str) -> dict[str, Any]:
+    """Load YAML using CSafeLoader when available."""
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    data = yaml.load(text, Loader=loader)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Sandbox YAML config root must be a mapping.")
+    return data
 
-init_app_vars() {
-    local name="$1"
-    app_name="$name"
-    persistent_home="$HOME/.local/sandbox/$app_name"
-    SERVICE_NAME="${app_name}"
-    env_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/${SERVICE_NAME}.env"
-    SERVICE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/${SERVICE_NAME}.service"
 
-    # Migrate old env file if it exists and new one does not
-    local old_env_file="$HOME/.local/sandbox/$app_name.env"
-    if [[ ! -f "$env_file" && -f "$old_env_file" ]]; then
-        mkdir -p "$(dirname "$env_file")"
-        mv "$old_env_file" "$env_file"
-        echo "Migrated environment file from $old_env_file to $env_file" >&2
-    fi
+def _yaml_dump(data: dict[str, Any]) -> str:
+    """Dump YAML cleanly without sorting user-friendly keys."""
+    dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+    return yaml.dump(data, Dumper=dumper, sort_keys=False, default_flow_style=False)
 
-    # Source env file if it exists
-    if [[ -f "$env_file" ]]; then
-        set +u
-        set -a
-        # shellcheck disable=SC1090
-        source "$env_file"
-        set +a
-        set -u
-    fi
 
-    export LAUNCHER_INSTALL_SOURCE="${LAUNCHER_INSTALL_SOURCE:-}"
+def host_home() -> str:
+    """Return the real host user home directory."""
+    home = os.environ.get("HOME")
+    if home:
+        return home
+    return str(Path.home())
 
-    # Apply defaults using constants
-    LAUNCHER_PRIVATE_BASEPATH=$(resolve_path "${LAUNCHER_PRIVATE_BASEPATH:-$DEFAULT_LAUNCHER_PRIVATE_BASEPATH}")
-    work_dir="$LAUNCHER_PRIVATE_BASEPATH/$app_name"
-}
 
-# Determine Calling Mode & App Name
-cmd_name=$(basename "$0")
+def host_uid() -> int:
+    """Return current user UID."""
+    return os.getuid()
 
-if [[ "$cmd_name" == "$LAUNCHER_NAME" || "$cmd_name" == "sandbox-launcher" ]]; then
-    central_mode=true
-    if [[ $# -ge 2 ]]; then
-        app_name="$2"
-    else
-        app_name=""
-    fi
-elif [[ "$cmd_name" == "sudo" || "$cmd_name" == "pkexec" ]]; then
-    central_mode=false
-    app_name=""
-else
-    central_mode=false
-    app_name="$cmd_name"
-fi
 
-if [[ -n "${app_name:-}" ]]; then
-    init_app_vars "$app_name"
-fi
+def xdg_config_home() -> Path:
+    """Return XDG config home directory."""
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path(host_home()) / ".config")
 
-# Helper: Display launcher help information
-show_help() {
-    cat <<EOF
-Sandbox-Ctl
 
-- scriptcopy [or install-script]
-    - Copy the sandbox-ctl script file to ~/.local/bin/sandbox-ctl
-- system <target> <install|uninstall|status|cat>
-    - Manage host system configurations (e.g. sandbox-sudo.rules)
-- install <app_name> [opts]
-    - Setup sandbox, service files, and symlink in ~/.local/bin
-    - Options:
-        --no-git-config (skip copying .gitconfig)
-        --new-config (overwrite environment file with defaults)
-        --new-config-from <path> (copy environment file from path)
-        --no-start (setup files without starting service)
-- uninstall <app_name>
-    - Remove symlinks, desktop, and systemd service files (preserves data)
-- destroy <app_name>
-    - Delete persistent sandbox home and env file
-- edit <app_name>
-    - Edit environment configuration file for app
-- cat <app_name>
-    - Print service file and environment configuration
-- selftest <app_name>
-    - Print config (cat) then run sandbox diagnostics
-- exec <app_name> [args...]
-    - Run the sandboxed application with optional args
-- run <app_name> <cmd> [args...]
-    - Run a custom command inside the sandbox
-- shell <app_name>
-    - Spawn an interactive shell inside the sandbox
-- hotshell [--all-access] [--gui] [--sudo] <app_name> [args...]
-    - Spawn an interactive shell with elevated hot access (SSH agent,
-      DBus, systemd, user Podman, KeePassXC browser socket, KVM if permitted, and <app_name> 🟣 indicator).
-      Pass --all-access to mount real host $HOME read/write at ~/real_home
-      (with ~/real_<username> symlink), grant unrestricted read/write access
-      to host /run/user/<id> (ignoring DISABLE_XDG_RUNTIME and tmpfs isolation),
-      and display high-contrast <app_name> 🚨 indicator with alert banner.
-      Pass --gui to enable Wayland, GPU acceleration, audio, and IPC sharing (🎨).
-      Pass --sudo (or --admin) to enable desktop GUI root privilege escalation
-      via host Polkit and systemd-run (⚡).
-- guishell <app_name> [args...]
-    - Spawn an interactive shell with GUI, GPU acceleration, Wayland,
-      audio, and USB access (<app_name> 🎨 indicator)
-- sudo <args...> / pkexec <args...>
-    - Execute a command as root with GUI desktop privilege escalation
-      via host Polkit (requires SANDBOX_SUDO_ENABLED=true or hotshell --sudo)
+def systemd_user_dir() -> Path:
+    """Return ~/.config/systemd/user directory."""
+    return xdg_config_home() / "systemd" / "user"
 
-Service Control Commands:
-- start <app_name>     - Start the systemd user service
-- stop <app_name>      - Stop the systemd user service
-- restart <app_name>   - Restart the systemd user service
-- status <app_name>    - Show status of the systemd user service
-- enable <app_name>    - Enable systemd user service on boot
-- disable <app_name>   - Disable systemd user service on boot
-- logs <app_name>      - Tail systemd user service logs
 
-Usage when called as a symlink (e.g. <app_name>):
-  - [args...]          - Run the sandboxed <app_name> with all arguments
-                         passed transparently to the original binary
+def resolve_path(val: str, extra_vars: dict[str, str] | None = None) -> str:
+    """Expand %h, ~, $HOME, $XDG_RUNTIME_DIR, and optional env vars in a path."""
+    home = host_home()
+    xdg_run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}"
+    out = val.replace("%h", home).replace("$HOME", home).replace("${HOME}", home)
+    out = out.replace("$XDG_RUNTIME_DIR", xdg_run).replace("${XDG_RUNTIME_DIR}", xdg_run)
+    if extra_vars:
+        for key, rep in extra_vars.items():
+            out = out.replace(f"${{{key}}}", rep).replace(f"${key}", rep)
+    if out.startswith("~"):
+        out = home + out[1:]
+    return out
 
-EOF
-}
 
-# Helper: Find the real binary on the host to avoid recursive launcher calls
-find_real_binary() {
-    local binary_name="$1"
-    # Clean PATH to exclude ~/.local/bin where the launcher symlink is located
-    local clean_path
-    clean_path=$(echo "$PATH" | tr ':' '\n' | grep -v "$HOME/.local/bin" | tr '\n' ':' | sed 's/:$//')
+def is_under(path: str, parent: str) -> bool:
+    """Return True if path equals or is inside parent."""
+    p = path.rstrip("/")
+    par = parent.rstrip("/")
+    return p == par or p.startswith(par + "/")
 
-    # Locate the binary in the cleaned PATH
-    PATH="$clean_path" command -v "$binary_name" || true
-}
 
-# Helper: Check if a path is under (or matches) a parent directory
-is_under() {
-    local path="$1"
-    local parent="$2"
-    path="${path%/}"
-    parent="${parent%/}"
-    [[ "$path" == "$parent" || "$path" == "$parent"/* ]]
-}
+def is_systemd_running() -> bool:
+    """Return True if the systemd user daemon private socket is reachable."""
+    xdg_run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}"
+    sock = Path(xdg_run) / "systemd" / "private"
+    try:
+        return stat.S_ISSOCK(sock.stat().st_mode)
+    except OSError:
+        return False
 
-# Helper: Initialize the sandbox directory structure
-initialize_sandbox() {
-    mkdir -p "$persistent_home" "$work_dir"
 
-    # Only create a mount point in persistent home if work_dir is under $HOME
-    if [[ "$work_dir" == "$HOME"/* ]]; then
-        local rel_work
-        rel_work=$(realpath --relative-to="$HOME" "$work_dir" 2>/dev/null || echo "agent-private/$app_name")
-        mkdir -p "$persistent_home/$rel_work"
-    fi
+def find_real_binary(binary_name: str) -> str | None:
+    """Locate binary_name in PATH excluding ~/.local/bin to avoid recursion."""
+    if "/" in binary_name:
+        p = Path(resolve_path(binary_name))
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    local_bin = os.path.realpath(str(Path(host_home()) / ".local" / "bin"))
+    parts = [
+        d
+        for d in os.environ.get("PATH", "/usr/local/bin:/usr/bin").split(":")
+        if d and os.path.realpath(d) != local_bin
+    ]
+    return shutil.which(binary_name, path=":".join(parts))
 
-    # Create default containers.conf if user podman is enabled and file is missing
-    local disable_user_podman="${DISABLE_USER_PODMAN:-$DEFAULT_DISABLE_USER_PODMAN}"
-    if [[ "$disable_user_podman" != "true" && "$disable_user_podman" != "1" ]]; then
-        local conf_dir="$persistent_home/.config/containers"
-        local conf_file="$conf_dir/containers.conf"
-        if [[ ! -f "$conf_file" ]]; then
-            mkdir -p "$conf_dir"
-            cat >"$conf_file" <<EOF
-[engine]
-remote = true
-active_service = "default"
 
-[engine.service_destinations.default]
-uri = "unix:///run/user/$(id -u)/podman/podman.sock"
-EOF
-        fi
-    fi
+def find_ssh_agent_socket() -> str | None:
+    """Discover an active host SSH agent UNIX socket."""
+    env_sock = os.environ.get("SSH_AUTH_SOCK", "")
+    if env_sock and _is_socket(env_sock):
+        return env_sock
+    xdg_run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}"
+    candidates = [
+        f"{xdg_run}/gcr/ssh",
+        f"{xdg_run}/keyring/ssh",
+        f"{xdg_run}/gnupg/S.gpg-agent.ssh",
+        f"{xdg_run}/ssh-agent.socket",
+        f"{xdg_run}/openssh_agent",
+    ]
+    for sock in candidates:
+        if _is_socket(sock):
+            return sock
+    for match in glob.glob("/tmp/agent.*") + glob.glob("/tmp/*/agent.*"):
+        if _is_socket(match):
+            return match
+    return None
 
-    # Setup sandbox ~/.local/bin with launcher, sudo, and pkexec symlinks
-    local p_bin="$persistent_home/.local/bin"
-    mkdir -p "$p_bin"
-    local current_script
-    current_script=$(realpath "$0" 2>/dev/null || true)
-    if [[ -n "$current_script" && -f "$current_script" ]]; then
-        if [[ ! -e "$p_bin/$LAUNCHER_NAME" || "$current_script" -nt "$p_bin/$LAUNCHER_NAME" ]]; then
-            cp -f "$current_script" "$p_bin/$LAUNCHER_NAME"
-            chmod 755 "$p_bin/$LAUNCHER_NAME"
-        fi
-    fi
-    ln -sfn "$LAUNCHER_NAME" "$p_bin/sudo"
-    ln -sfn "$LAUNCHER_NAME" "$p_bin/pkexec"
-}
 
-# Helper: Find active SSH agent socket if not set or invalid
-find_ssh_agent_socket() {
-    if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK:-}" ]]; then
-        echo "$SSH_AUTH_SOCK"
-        return 0
-    fi
+def _is_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
 
-    local xdg_run="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    local candidates=(
-        "$xdg_run/gcr/ssh"
-        "$xdg_run/keyring/ssh"
-        "$xdg_run/gnupg/S.gpg-agent.ssh"
-        "$xdg_run/ssh-agent.socket"
-        "$xdg_run/openssh_agent"
+
+@dataclass
+class MountSpec:
+    """Normalized host -> sandbox bind mount specification."""
+
+    src: str
+    dst: str
+    ro: bool = False
+
+
+def parse_extra_mount(
+    item: str | dict[str, Any], extra_vars: dict[str, str] | None = None
+) -> MountSpec:
+    """Parse 'host:sandbox[:ro|rw]' or {src, dst, ro} into MountSpec."""
+    home = host_home()
+    if isinstance(item, dict):
+        src = resolve_path(str(item["src"]), extra_vars)
+        dst_raw = str(item.get("dst") or item["src"])
+        ro = bool(item.get("ro", False))
+    else:
+        raw = str(item).strip()
+        ro = False
+        if raw.endswith(":ro"):
+            ro = True
+            raw = raw[:-3]
+        elif raw.endswith(":rw"):
+            ro = False
+            raw = raw[:-3]
+        if ":" in raw:
+            src_raw, dst_raw = raw.split(":", 1)
+        else:
+            src_raw, dst_raw = raw, raw
+        src = resolve_path(src_raw, extra_vars)
+    dst_expanded = resolve_path(dst_raw, extra_vars)
+    dst = dst_expanded if dst_expanded.startswith("/") else f"{home}/{dst_expanded}"
+    return MountSpec(src=src, dst=dst, ro=ro)
+
+
+@dataclass
+class MountsConfig:
+    """Extendable mount groups."""
+
+    private: list[str] = field(default_factory=list)
+    sandbox: list[str] = field(default_factory=list)
+    extra: list[str | dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class SidecarConfig:
+    """Sidecar process running alongside the main service inside one systemd unit."""
+
+    name: str
+    cmd: str
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str | None] = field(default_factory=dict)
+    secrets: dict[str, str | None] = field(default_factory=dict)
+
+
+@dataclass
+class ServiceConfig:
+    """Main sandboxed systemd user service configuration."""
+
+    enabled: bool = False
+    cmd: str = "sleep"
+    args: list[str] = field(default_factory=lambda: ["10"])
+    workdir: str | None = None
+    capabilities: dict[str, bool] = field(default_factory=dict)
+    mounts: MountsConfig = field(default_factory=MountsConfig)
+    env: dict[str, str | None] = field(default_factory=dict)
+    secrets: dict[str, str | None] = field(default_factory=dict)
+    sidecars: list[SidecarConfig] = field(default_factory=list)
+
+
+@dataclass
+class IsolatedHelperConfig:
+    """Optional unsandboxed host companion unit auto-started with main service."""
+
+    enabled: bool = False
+    cmd: str = ""
+    args: list[str] = field(default_factory=list)
+    expose_sockets: list[str | dict[str, Any]] = field(default_factory=list)
+    mounts: MountsConfig = field(default_factory=MountsConfig)
+    env: dict[str, str | None] = field(default_factory=dict)
+    secrets: dict[str, str | None] = field(default_factory=dict)
+
+
+@dataclass
+class ProfileConfig:
+    """Named capability/mount/env/secret overlay under top-level `profiles:`."""
+
+    capabilities: dict[str, bool] = field(default_factory=dict)
+    mounts: MountsConfig = field(default_factory=MountsConfig)
+    env: dict[str, str | None] = field(default_factory=dict)
+    secrets: dict[str, str | None] = field(default_factory=dict)
+
+
+@dataclass
+class WrapperConfig:
+    """Wrapped binary entry in ~/.local/bin/<name> under top-level `wrapper:`."""
+
+    name: str
+    profile: str | None = None
+    default_args: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DesktopEntryConfig:
+    """Desktop entry generated under ~/.local/share/applications/<id>.desktop."""
+
+    id: str
+    name: str
+    exec_cmd: str
+    comment: str = "Sandboxed application"
+    try_exec: str | None = None
+    icon: str = ""
+    categories: str = "Utility;"
+    terminal: bool = False
+    mime_types: list[str] = field(default_factory=list)
+    no_display: bool = False
+    startup_notify: bool = True
+
+
+@dataclass
+class HooksConfig:
+    """Sandboxed install/uninstall lifecycle hooks."""
+
+    run_uninstall_before_install: bool = True
+    uninstall: list[str] = field(default_factory=list)
+    install: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SandboxConfig:
+    """Top-level parsed sandbox YAML configuration."""
+
+    name: str
+    schema_version: int = 1
+    engine: str = "auto"
+    private_basepath: str = "~/agent-private"
+    init_default_project: bool = False
+    install_source: str = ""
+    capabilities: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_CAPABILITIES))
+    mounts: MountsConfig = field(default_factory=MountsConfig)
+    env: dict[str, str | None] = field(default_factory=dict)
+    secrets: dict[str, str | None] = field(default_factory=dict)
+    profiles: dict[str, ProfileConfig] = field(default_factory=dict)
+    hooks: HooksConfig = field(default_factory=HooksConfig)
+    service: ServiceConfig = field(default_factory=ServiceConfig)
+    isolated_helper: IsolatedHelperConfig = field(default_factory=IsolatedHelperConfig)
+    wrapper: list[WrapperConfig] = field(default_factory=list)
+    desktop: list[DesktopEntryConfig] = field(default_factory=list)
+    config_path: Path | None = None
+
+
+def merge_env(base: Mapping[str, str | None], override: Mapping[str, str | None]) -> dict[str, str]:
+    """Merge env/secret dicts; None value in override deletes inherited key."""
+    merged: dict[str, str | None] = dict(base)
+    for k, v in override.items():
+        if v is None:
+            merged.pop(k, None)
+        else:
+            merged[k] = str(v)
+    return {k: str(v) for k, v in merged.items() if v is not None}
+
+
+def _dedup_list(items: list[Any]) -> list[Any]:
+    seen: list[Any] = []
+    for item in items:
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
+def merge_mounts(base: MountsConfig, extra: MountsConfig) -> MountsConfig:
+    """Additively merge MountsConfig lists with deduplication."""
+    return MountsConfig(
+        private=_dedup_list(list(base.private) + list(extra.private)),
+        sandbox=_dedup_list(list(base.sandbox) + list(extra.sandbox)),
+        extra=_dedup_list(list(base.extra) + list(extra.extra)),
     )
 
-    for sock in "${candidates[@]}"; do
-        if [[ -S "$sock" ]]; then
-            echo "$sock"
-            return 0
-        fi
-    done
 
-    local tmp_sock
-    while IFS= read -r tmp_sock; do
-        if [[ -S "$tmp_sock" ]]; then
-            echo "$tmp_sock"
-            return 0
-        fi
-    done < <(find /tmp -maxdepth 2 -type s -name "agent.*" 2>/dev/null)
+def merge_capabilities(base: dict[str, bool], override: dict[str, bool]) -> dict[str, bool]:
+    """Merge positive capability booleans."""
+    merged = dict(DEFAULT_CAPABILITIES)
+    merged.update(base)
+    merged.update(override)
+    if not merged.get("dbus", False):
+        merged["systemd"] = False
+    return merged
 
-    return 1
-}
 
-# Helper: Build unified sandbox configurations
-build_sandbox_config() {
-    local target_mode="$1" # "systemd" or "bwrap"
-    local target_cwd="${2:-$HOME}"
-    local static_service="${_LAUNCHER_STATIC_SERVICE:-false}"
-    local service_gui="${LAUNCHER_SERVICE_GUI:-$DEFAULT_LAUNCHER_SERVICE_GUI}"
-    local allow_kvm="${_LAUNCHER_ALLOW_KVM:-false}"
-    local allow_all_access="${_LAUNCHER_ALL_ACCESS:-false}"
-    local sandbox_name="${_LAUNCHER_SANDBOX_NAME:-$app_name}"
-    # Extract values from environment with defaults
-    local disable_ipc_share="${DISABLE_IPC_SHARE:-$DEFAULT_DISABLE_IPC_SHARE}"
-    local disable_pid_share="${DISABLE_PID_SHARE:-$DEFAULT_DISABLE_PID_SHARE}"
-    local disable_hardware="${DISABLE_HARDWARE:-$DEFAULT_DISABLE_HARDWARE}"
-    local launcher_private_basepath
-    launcher_private_basepath=$(resolve_path "${LAUNCHER_PRIVATE_BASEPATH:-$DEFAULT_LAUNCHER_PRIVATE_BASEPATH}")
-    local launcher_private_mounts="${LAUNCHER_PRIVATE_MOUNTS:-$DEFAULT_LAUNCHER_PRIVATE_MOUNTS}"
-    local launcher_sandbox_mounts="${LAUNCHER_SANDBOX_MOUNTS:-$DEFAULT_LAUNCHER_SANDBOX_MOUNTS}"
-    local launcher_extra_mounts="${LAUNCHER_EXTRA_MOUNTS:-$DEFAULT_LAUNCHER_EXTRA_MOUNTS}"
-    local disable_xdg_runtime="${DISABLE_XDG_RUNTIME:-$DEFAULT_DISABLE_XDG_RUNTIME}"
-    local disable_ssh_auth="${DISABLE_SSH_AUTH:-$DEFAULT_DISABLE_SSH_AUTH}"
-    local disable_wayland="${DISABLE_WAYLAND:-$DEFAULT_DISABLE_WAYLAND}"
-    local disable_x11="${DISABLE_X11:-$DEFAULT_DISABLE_X11}"
-    if [[ "$static_service" == "true" && "$service_gui" != "true" && "$service_gui" != "1" ]]; then
-        disable_wayland="true"
-        disable_x11="true"
-    fi
-    local disable_audio="${DISABLE_AUDIO:-$DEFAULT_DISABLE_AUDIO}"
-    local disable_dbus="${DISABLE_DBUS:-$DEFAULT_DISABLE_DBUS}"
-    local disable_systemd="${DISABLE_SYSTEMD:-$DEFAULT_DISABLE_SYSTEMD}"
-    if [[ "$disable_dbus" == "true" || "$disable_dbus" == "1" ]]; then
-        disable_systemd="true"
-    fi
-    local disable_keepassxc_browser_socket="${DISABLE_KEEPASSXC_BROWSER_SOCKET:-$DEFAULT_DISABLE_KEEPASSXC_BROWSER_SOCKET}"
-    local disable_user_podman="${DISABLE_USER_PODMAN:-$DEFAULT_DISABLE_USER_PODMAN}"
-    local can_access_kvm="false"
-    if [[ "$allow_kvm" == "true" || "$allow_kvm" == "1" ]]; then
-        if [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
-            can_access_kvm="true"
-        fi
-    fi
+def _parse_mounts(raw: dict[str, Any] | None) -> MountsConfig:
+    if not raw:
+        return MountsConfig()
+    return MountsConfig(
+        private=list(raw.get("private") or []),
+        sandbox=list(raw.get("sandbox") or []),
+        extra=list(raw.get("extra") or []),
+    )
 
-    # Determine DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, SSH_AUTH_SOCK
-    local display="${DISPLAY:-}"
-    local xauthority="${XAUTHORITY:-}"
-    local xauth_is_xwayland="false"
-    if [[ -n "$xauthority" && "$xauthority" == */.mutter-Xwaylandauth* ]]; then
-        xauth_is_xwayland="true"
-    fi
-    local host_run_user
-    host_run_user="/run/user/$(id -u)"
-    local xdg_runtime_dir="${XDG_RUNTIME_DIR:-$host_run_user}"
-    local ssh_auth_sock="${SSH_AUTH_SOCK:-}"
-    if [[ "$disable_ssh_auth" != "true" && "$disable_ssh_auth" != "1" ]]; then
-        if [[ -z "$ssh_auth_sock" || ! -S "$ssh_auth_sock" ]]; then
-            ssh_auth_sock=$(find_ssh_agent_socket || true)
-        fi
-    fi
-    local host_real_home="${HOME:-}"
-    if [[ -z "$host_real_home" ]]; then
-        host_real_home="$(getent passwd "$(id -u)" | cut -d: -f6)"
-    fi
-    local host_username
-    host_username="$(id -un 2>/dev/null || echo user)"
-    local kpxc_browser_sock=""
-    local kpxc_symlink_sock=""
-    if [[ "$disable_keepassxc_browser_socket" != "true" && "$disable_keepassxc_browser_socket" != "1" ]]; then
-        local xdg_run="${xdg_runtime_dir:-$host_run_user}"
-        local target_sock="$xdg_run/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer"
-        local symlink_sock="$xdg_run/org.keepassxc.KeePassXC.BrowserServer"
-        if [[ -S "$target_sock" || -e "$target_sock" ]]; then
-            kpxc_browser_sock="$target_sock"
-            if [[ -S "$symlink_sock" || -e "$symlink_sock" || -L "$symlink_sock" ]]; then
-                kpxc_symlink_sock="$symlink_sock"
-            fi
-        elif [[ -S "$symlink_sock" || -e "$symlink_sock" || -L "$symlink_sock" ]]; then
-            kpxc_browser_sock="$symlink_sock"
-        fi
-    fi
 
-    if [[ "$allow_all_access" == "true" ]]; then
-        mkdir -p "$persistent_home/real_home" 2>/dev/null || true
-        ln -sfn "real_home" "$persistent_home/real_${host_username}" 2>/dev/null || true
-    fi
+def _parse_dict_nullable(raw: dict[str, Any] | None) -> dict[str, str | None]:
+    if not raw:
+        return {}
+    return {str(k): (None if v is None else str(v)) for k, v in raw.items()}
 
-    if [[ "$target_mode" == "systemd" ]]; then
-        # Return systemd properties
-        echo "NoNewPrivileges=yes"
-        echo "CapabilityBoundingSet="
-        echo "AmbientCapabilities="
-        echo "ProtectSystem=strict"
-        echo "PrivateTmp=yes"
-        # Relocated HOME
-        echo "TemporaryFileSystem=$HOME"
-        echo "BindPaths=$persistent_home:$HOME"
-        echo "WorkingDirectory=$target_cwd"
-        echo "Environment=HOME=$HOME"
-        echo "Environment=\"SANDBOX_NAME=$sandbox_name\""
-        echo "Environment=SANDBOX_ENGINE=systemd"
-        echo "Environment=SANDBOX=$app_name"
-        local current_path="${PATH:-/usr/local/bin:/usr/bin}"
-        if [[ "$current_path" != "$HOME/.local/bin:"* && "$current_path" != *":$HOME/.local/bin:"* && "$current_path" != *":$HOME/.local/bin" ]]; then
-            current_path="$HOME/.local/bin:$current_path"
-        fi
-        echo "Environment=PATH=$current_path"
 
-        # LAUNCHER_EXPORTS
-        if [[ ${#LAUNCHER_EXPORTS[@]} -gt 0 ]]; then
-            for exp in "${LAUNCHER_EXPORTS[@]}"; do
-                if [[ -n "$exp" ]]; then
-                    echo "Environment=$exp"
-                fi
-            done
-        fi
+def parse_yaml_config(
+    data: dict[str, Any], fallback_name: str, config_path: Path | None = None
+) -> SandboxConfig:
+    """Parse raw YAML dict into a validated SandboxConfig."""
+    name = str(data.get("name") or fallback_name)
+    general = data.get("general") or {}
+    caps = merge_capabilities(
+        DEFAULT_CAPABILITIES,
+        {str(k): bool(v) for k, v in (general.get("capabilities") or {}).items()},
+    )
+    mounts = _parse_mounts(general.get("mounts"))
+    if not mounts.extra and "mounts" not in general:
+        mounts.extra = ["~/agent-shared:agent-shared", "/data/download:download"]
+    env = _parse_dict_nullable(general.get("env"))
+    secrets = _parse_dict_nullable(general.get("secrets"))
 
-        # Workspace bind
-        echo "BindPaths=$work_dir:$work_dir"
+    hooks_raw = data.get("hooks") or {}
+    hooks = HooksConfig(
+        run_uninstall_before_install=bool(hooks_raw.get("run_uninstall_before_install", True)),
+        uninstall=[str(c) for c in (hooks_raw.get("uninstall") or [])],
+        install=[str(c) for c in (hooks_raw.get("install") or [])],
+    )
 
-        # Private devices/hardware
-        if [[ "$disable_hardware" == "true" || "$disable_hardware" == "1" ]]; then
-            echo "PrivateDevices=yes"
-            if [[ "$can_access_kvm" == "true" ]]; then
-                echo "BindPaths=/dev/kvm:/dev/kvm"
-            fi
-        else
-            echo "PrivateDevices=no"
-        fi
+    svc_raw = data.get("service") or {}
+    sidecars: list[SidecarConfig] = []
+    for sc in svc_raw.get("sidecars") or []:
+        if isinstance(sc, dict) and sc.get("name"):
+            sidecars.append(
+                SidecarConfig(
+                    name=str(sc["name"]),
+                    cmd=str(sc.get("cmd") or sc["name"]),
+                    args=[str(a) for a in (sc.get("args") or [])],
+                    env=_parse_dict_nullable(sc.get("env")),
+                    secrets=_parse_dict_nullable(sc.get("secrets")),
+                )
+            )
+    service = ServiceConfig(
+        enabled=bool(svc_raw.get("enabled", False)),
+        cmd=str(svc_raw.get("cmd") or "sleep"),
+        args=[str(a) for a in (svc_raw.get("args") or (["10"] if not svc_raw.get("cmd") else []))],
+        workdir=str(svc_raw["workdir"]) if svc_raw.get("workdir") else None,
+        capabilities={str(k): bool(v) for k, v in (svc_raw.get("capabilities") or {}).items()},
+        mounts=_parse_mounts(svc_raw.get("mounts")),
+        env=_parse_dict_nullable(svc_raw.get("env")),
+        secrets=_parse_dict_nullable(svc_raw.get("secrets")),
+        sidecars=sidecars,
+    )
 
-        # Private IPC
-        if [[ "$disable_ipc_share" == "true" || "$disable_ipc_share" == "1" ]]; then
-            echo "PrivateIPC=yes"
-        else
-            echo "PrivateIPC=no"
-        fi
+    hlp_raw = data.get("isolated_helper") or {}
+    isolated_helper = IsolatedHelperConfig(
+        enabled=bool(hlp_raw.get("enabled", False)),
+        cmd=str(hlp_raw.get("cmd") or ""),
+        args=[str(a) for a in (hlp_raw.get("args") or [])],
+        expose_sockets=list(hlp_raw.get("expose_sockets") or []),
+        mounts=_parse_mounts(hlp_raw.get("mounts")),
+        env=_parse_dict_nullable(hlp_raw.get("env")),
+        secrets=_parse_dict_nullable(hlp_raw.get("secrets")),
+    )
 
-        # Extra hardening
-        echo "ProtectKernelTunables=yes"
-        echo "ProtectKernelModules=yes"
-        echo "ProtectKernelLogs=yes"
-        echo "ProtectControlGroups=yes"
-        echo "ProtectClock=yes"
-        echo "ProtectHostname=yes"
-        echo "LockPersonality=yes"
-        # RestrictSUIDSGID is set to no so systemd does not install a seccomp filter on openat2(2),
-        # allowing nested bubblewrap (bwrap) execution inside the sandbox by default.
-        echo "RestrictSUIDSGID=no"
-        echo "KeyringMode=private"
-        echo "RestrictRealtime=yes"
-        echo "UMask=0077"
-        echo "LimitSTACK=infinity"
-        echo "TasksMax=infinity"
-        # GUI display environment variables (X11 / Xwayland)
-        local allow_xauth="false"
-        if [[ "$disable_x11" != "true" && "$disable_x11" != "1" ]]; then
-            if [[ -n "$display" ]]; then
-                echo "Environment=DISPLAY=$display"
-            fi
-            if [[ -n "$xauthority" && -f "$xauthority" ]]; then
-                if [[ "$xauth_is_xwayland" == "true" ]]; then
-                    if [[ "$static_service" != "true" && "$disable_wayland" != "true" && "$disable_wayland" != "1" && "$disable_xdg_runtime" != "true" && "$disable_xdg_runtime" != "1" ]]; then
-                        allow_xauth="true"
-                    fi
-                else
-                    allow_xauth="true"
-                fi
-            fi
-            if [[ "$allow_xauth" == "true" ]]; then
-                echo "Environment=XAUTHORITY=$xauthority"
-                echo "BindReadOnlyPaths=-$xauthority:$xauthority"
-            fi
-            if [[ -n "$display" || "$allow_xauth" == "true" ]]; then
-                echo "BindReadOnlyPaths=-/tmp/.X11-unix:/tmp/.X11-unix"
-            fi
-        fi
+    profiles: dict[str, ProfileConfig] = {}
+    for pname, praw in (data.get("profiles") or {}).items():
+        if isinstance(praw, dict):
+            profiles[str(pname)] = ProfileConfig(
+                capabilities={str(k): bool(v) for k, v in (praw.get("capabilities") or {}).items()},
+                mounts=_parse_mounts(praw.get("mounts")),
+                env=_parse_dict_nullable(praw.get("env")),
+                secrets=_parse_dict_nullable(praw.get("secrets")),
+            )
 
-        # Wayland, Audio, DBus (selective runtime mounting or full runtime under --all-access)
-        if [[ "$allow_all_access" == "true" ]]; then
-            local run_dir="${xdg_runtime_dir:-$host_run_user}"
-            echo "Environment=XDG_RUNTIME_DIR=$run_dir"
-            if [[ -d "$host_run_user" ]]; then
-                echo "BindPaths=$host_run_user:$host_run_user"
-            fi
-            if [[ -n "$xdg_runtime_dir" && "$xdg_runtime_dir" != "$host_run_user" && -d "$xdg_runtime_dir" ]]; then
-                echo "BindPaths=$xdg_runtime_dir:$xdg_runtime_dir"
-            fi
-        elif [[ "$disable_xdg_runtime" != "true" && "$disable_xdg_runtime" != "1" && -n "$xdg_runtime_dir" && -d "$xdg_runtime_dir" ]]; then
-            echo "Environment=XDG_RUNTIME_DIR=$xdg_runtime_dir"
-            echo "TemporaryFileSystem=$xdg_runtime_dir"
+    wrapper: list[WrapperConfig] = []
+    for w in data.get("wrapper") or data.get("binaries") or []:
+        if isinstance(w, str) and w.strip():
+            wrapper.append(WrapperConfig(name=w.strip()))
+        elif isinstance(w, dict):
+            if "name" in w:
+                wrapper.append(
+                    WrapperConfig(
+                        name=str(w["name"]),
+                        profile=str(w["profile"]) if w.get("profile") else None,
+                        default_args=[str(a) for a in (w.get("default_args") or [])],
+                    )
+                )
+            elif len(w) == 1:
+                wname, wbody = next(iter(w.items()))
+                body = wbody if isinstance(wbody, dict) else {}
+                wrapper.append(
+                    WrapperConfig(
+                        name=str(wname),
+                        profile=str(body["profile"]) if body.get("profile") else None,
+                        default_args=[str(a) for a in (body.get("default_args") or [])],
+                    )
+                )
 
-            # Wayland
-            if [[ "$disable_wayland" != "true" && "$disable_wayland" != "1" ]]; then
-                local wl_display="${WAYLAND_DISPLAY:-wayland-0}"
-                if [[ -e "$xdg_runtime_dir/$wl_display" || "$static_service" == "true" ]]; then
-                    echo "BindPaths=-$xdg_runtime_dir/$wl_display:$xdg_runtime_dir/$wl_display"
-                fi
-                if [[ -e "$xdg_runtime_dir/${wl_display}.lock" || "$static_service" == "true" ]]; then
-                    echo "BindPaths=-$xdg_runtime_dir/${wl_display}.lock:$xdg_runtime_dir/${wl_display}.lock"
-                fi
-                # Include Xwayland/Mutter auth files only for transient GUI runs (ephemeral random suffix breaks static units)
-                if [[ "$static_service" != "true" && "$disable_x11" != "true" && "$disable_x11" != "1" ]]; then
-                    local old_nullglob
-                    old_nullglob=$(shopt -p nullglob || true)
-                    shopt -s nullglob
-                    for auth_file in "$xdg_runtime_dir"/.mutter-Xwaylandauth*; do
-                        if [[ "$auth_file" != "$xauthority" || "$allow_xauth" != "true" ]]; then
-                            echo "BindPaths=-$auth_file:$auth_file"
-                        fi
-                    done
-                    eval "$old_nullglob"
-                fi
-            fi
+    desktop: list[DesktopEntryConfig] = []
+    for g in data.get("desktop") or data.get("gui_entries") or []:
+        if isinstance(g, dict) and g.get("id"):
+            desktop.append(
+                DesktopEntryConfig(
+                    id=str(g["id"]),
+                    name=str(g.get("name") or g["id"]),
+                    exec_cmd=str(g.get("exec") or ""),
+                    comment=str(g.get("comment") or "Sandboxed application"),
+                    try_exec=str(g["try_exec"]) if g.get("try_exec") else None,
+                    icon=str(g.get("icon") or ""),
+                    categories=str(g.get("categories") or "Utility;"),
+                    terminal=bool(g.get("terminal", False)),
+                    mime_types=[str(m) for m in (g.get("mime_types") or [])],
+                    no_display=bool(g.get("no_display", False)),
+                    startup_notify=bool(g.get("startup_notify", True)),
+                )
+            )
 
-            # Audio (Pipewire / PulseAudio)
-            if [[ "$disable_audio" != "true" && "$disable_audio" != "1" ]]; then
-                for item in pipewire-0 pipewire-0.lock pipewire-0-manager pipewire-0-manager.lock pulse; do
-                    if [[ -e "$xdg_runtime_dir/$item" || "$static_service" == "true" ]]; then
-                        echo "BindPaths=-$xdg_runtime_dir/$item:$xdg_runtime_dir/$item"
-                    fi
-                done
-                if [[ "$host_run_user" != "$xdg_runtime_dir" && -d "$host_run_user/pulse" ]]; then
-                    echo "BindPaths=-$host_run_user/pulse:$host_run_user/pulse"
-                fi
-            fi
+    return SandboxConfig(
+        name=name,
+        schema_version=int(data.get("schema_version", 1)),
+        engine=str(data.get("engine") or "auto"),
+        private_basepath=str(data.get("private_basepath") or "~/agent-private"),
+        init_default_project=bool(data.get("init_default_project", False)),
+        install_source=str(data.get("install_source") or ""),
+        capabilities=caps,
+        mounts=mounts,
+        env=env,
+        secrets=secrets,
+        profiles=profiles,
+        hooks=hooks,
+        service=service,
+        isolated_helper=isolated_helper,
+        wrapper=wrapper,
+        desktop=desktop,
+        config_path=config_path,
+    )
 
-            # DBus
-            if [[ "$disable_dbus" != "true" && "$disable_dbus" != "1" ]]; then
-                if [[ -e "$xdg_runtime_dir/bus" || "$static_service" == "true" ]]; then
-                    echo "BindPaths=-$xdg_runtime_dir/bus:$xdg_runtime_dir/bus"
-                fi
-                if [[ "$disable_systemd" != "true" && "$disable_systemd" != "1" && (-d "$xdg_runtime_dir/systemd" || "$static_service" == "true") ]]; then
-                    echo "BindPaths=-$xdg_runtime_dir/systemd:$xdg_runtime_dir/systemd"
-                fi
-            fi
-        fi
-        # System D-Bus socket for privilege escalation / systemd-run
-        if [[ "$disable_dbus" != "true" && "$disable_dbus" != "1" && -e "/run/dbus/system_bus_socket" ]]; then
-            echo "BindPaths=-/run/dbus/system_bus_socket:/run/dbus/system_bus_socket"
-        fi
-        # Podman socket forwarding
-        if [[ "$disable_user_podman" != "true" && "$disable_user_podman" != "1" ]]; then
-            local host_podman_sock="$host_run_user/podman/podman.sock"
-            if [[ -S "$host_podman_sock" || -e "$host_podman_sock" || "$static_service" == "true" ]]; then
-                echo "BindPaths=-$host_podman_sock:$host_podman_sock"
-                echo "Environment=CONTAINER_HOST=unix://$host_podman_sock"
-            fi
-        fi
 
-        # SSH agent forwarding
-        if [[ "$disable_ssh_auth" != "true" && "$disable_ssh_auth" != "1" && -n "$ssh_auth_sock" && -S "$ssh_auth_sock" ]]; then
-            echo "Environment=SSH_AUTH_SOCK=$ssh_auth_sock"
-            echo "BindPaths=-$ssh_auth_sock:$ssh_auth_sock"
-        fi
+def parse_legacy_env(env_path: Path, app_name: str) -> SandboxConfig:
+    """Read-only compatibility fallback for legacy Bash <app>.env files."""
+    print(
+        f"Notice: Loading legacy '{env_path}'. Migrate to '{env_path.with_suffix('.yml')}'.",
+        file=sys.stderr,
+    )
+    probe = (
+        f"set +u; source {shlex.quote(str(env_path))}; "
+        "python3 -c 'import json, os; print(json.dumps(dict(os.environ)))'"
+    )
+    res = subprocess.run(
+        ["/usr/bin/bash", "-c", probe], capture_output=True, text=True, check=False
+    )
+    loaded = json.loads(res.stdout) if res.returncode == 0 and res.stdout.strip() else {}
 
-        # KeePassXC BrowserServer socket forwarding
-        if [[ "$disable_keepassxc_browser_socket" != "true" && "$disable_keepassxc_browser_socket" != "1" ]]; then
-            if [[ -n "$kpxc_browser_sock" ]]; then
-                echo "Environment=KEEPASSXC_BROWSER_SOCKET_PATH=$kpxc_browser_sock"
-                if [[ "$allow_all_access" != "true" ]]; then
-                    echo "BindPaths=-$kpxc_browser_sock:$kpxc_browser_sock"
-                    if [[ -n "$kpxc_symlink_sock" && "$kpxc_symlink_sock" != "$kpxc_browser_sock" ]]; then
-                        echo "BindPaths=-$kpxc_symlink_sock:$kpxc_symlink_sock"
-                    fi
-                fi
-            fi
-        fi
+    def _neg(key: str, default_enabled: bool) -> bool:
+        val = loaded.get(key)
+        if val is None:
+            return default_enabled
+        return str(val).lower() not in ("true", "1")
 
-        # Real host home mount
-        if [[ "$allow_all_access" == "true" ]]; then
-            echo "BindPaths=$host_real_home:$HOME/real_home"
-            echo "Environment=REAL_HOME=$HOME/real_home"
-        fi
+    caps = {
+        "xdg_runtime": _neg("DISABLE_XDG_RUNTIME", True),
+        "ssh_auth": _neg("DISABLE_SSH_AUTH", True),
+        "wayland": _neg("DISABLE_WAYLAND", True),
+        "x11": _neg("DISABLE_X11", True),
+        "audio": _neg("DISABLE_AUDIO", True),
+        "dbus": _neg("DISABLE_DBUS", True),
+        "systemd": _neg("DISABLE_SYSTEMD", False),
+        "hardware": _neg("DISABLE_HARDWARE", True),
+        "ipc_share": _neg("DISABLE_IPC_SHARE", False),
+        "pid_share": _neg("DISABLE_PID_SHARE", False),
+        "keepassxc_browser_socket": _neg("DISABLE_KEEPASSXC_BROWSER_SOCKET", False),
+        "user_podman": _neg("DISABLE_USER_PODMAN", False),
+        "kvm": False,
+    }
+    mounts = MountsConfig(
+        private=loaded.get("LAUNCHER_PRIVATE_MOUNTS", "").split(),
+        sandbox=loaded.get("LAUNCHER_SANDBOX_MOUNTS", "").split(),
+        extra=loaded.get(
+            "LAUNCHER_EXTRA_MOUNTS", "~/agent-shared:agent-shared /data/download:download"
+        ).split(),
+    )
+    service = ServiceConfig(
+        enabled=loaded.get("LAUNCHER_SERVICE_ENABLED", "").lower() in ("true", "1"),
+        cmd=loaded.get("LAUNCHER_SERVICE_CMD", "sleep"),
+        args=shlex.split(loaded.get("LAUNCHER_SERVICE_ARGS", "10")),
+    )
+    return SandboxConfig(
+        name=app_name,
+        engine=loaded.get("LAUNCHER_ENGINE", "auto"),
+        private_basepath=loaded.get("LAUNCHER_PRIVATE_BASEPATH", "~/agent-private"),
+        init_default_project=loaded.get("LAUNCHER_INIT_DEFAULT_PROJECT", "").lower()
+        in ("true", "1"),
+        install_source=loaded.get("LAUNCHER_INSTALL_SOURCE", ""),
+        capabilities=merge_capabilities(DEFAULT_CAPABILITIES, caps),
+        mounts=mounts,
+        service=service,
+        config_path=env_path,
+    )
 
-        # LAUNCHER_PRIVATE_MOUNTS
-        for m in $launcher_private_mounts; do
-            if [[ -n "$m" ]]; then
-                local mount_path
-                if [[ "$m" == /* || "$m" == ~* || "$m" == %h* ]]; then
-                    mount_path=$(resolve_path "$m")
-                else
-                    mount_path=$(resolve_path "$launcher_private_basepath/$m")
-                fi
-                mkdir -p "$mount_path" || true
-                if [[ "$mount_path" == "$HOME"/* ]]; then
-                    local rel_target="${mount_path#"$HOME"/}"
-                    local real_target_path="$persistent_home/$rel_target"
-                    if [[ -L "$real_target_path" ]]; then
-                        rm -f "$real_target_path"
-                    fi
-                    mkdir -p "$real_target_path" 2>/dev/null || true
-                fi
-                echo "BindPaths=$mount_path:$mount_path"
-            fi
-        done
 
-        # LAUNCHER_SANDBOX_MOUNTS
-        for m in $launcher_sandbox_mounts; do
-            if [[ -n "$m" ]]; then
-                local sandbox_name="${m%%/*}"
-                local subpath="${m#*/}"
-                mkdir -p "$HOME/.local/sandbox/${sandbox_name}/${subpath}"
-                mkdir -p "$persistent_home/${subpath}"
-                echo "BindPaths=$HOME/.local/sandbox/${sandbox_name}/${subpath}:$HOME/${subpath}"
-            fi
-        done
-
-        # LAUNCHER_EXTRA_MOUNTS
-        for m in $launcher_extra_mounts; do
-            if [[ -n "$m" ]]; then
-                local host_path="${m%%:*}"
-                local sandbox_path="${m#*:}"
-                host_path="${host_path//%h/$HOME}"
-                host_path="${host_path//\~/$HOME}"
-                host_path="${host_path//\$HOME/$HOME}"
-
-                local target_path
-                if [[ "$sandbox_path" == /* ]]; then
-                    target_path="$sandbox_path"
-                else
-                    target_path="$HOME/$sandbox_path"
-                fi
-
-                mkdir -p "$host_path" || true
-
-                # For host creation of target mount point inside persistent home
-                if [[ "$target_path" == "$HOME"/* ]]; then
-                    local rel_target="${target_path#"$HOME"/}"
-                    local real_target_path="$persistent_home/$rel_target"
-                    if [[ -L "$real_target_path" ]]; then
-                        rm -f "$real_target_path"
-                    fi
-                    mkdir -p "$real_target_path" 2>/dev/null || true
-                fi
-
-                echo "BindPaths=$host_path:$target_path"
-            fi
-        done
-
-    elif [[ "$target_mode" == "bwrap" ]]; then
-        # Return bubblewrap arguments (space-separated, line-by-line)
-        echo "--die-with-parent"
-        echo "--new-session"
-        echo "--ro-bind"
-        echo "/"
-        echo "/"
-        echo "--tmpfs"
-        echo "/tmp"
-        echo "--ro-bind"
-        echo "/sys"
-        echo "/sys"
-        echo "--proc"
-        echo "/proc"
-
-        # Relocated HOME
-        echo "--tmpfs"
-        echo "$HOME"
-        echo "--bind"
-        echo "$persistent_home"
-        echo "$HOME"
-        echo "--bind"
-        echo "$work_dir"
-        echo "$work_dir"
-        echo "--setenv"
-        echo "HOME"
-        echo "$HOME"
-        echo "--setenv"
-        echo "SANDBOX_NAME"
-        echo "$sandbox_name"
-        echo "--setenv"
-        echo "SANDBOX_ENGINE"
-        echo "bwrap"
-        echo "--setenv"
-        echo "SANDBOX"
-        echo "$app_name"
-        local current_path="${PATH:-/usr/local/bin:/usr/bin}"
-        if [[ "$current_path" != "$HOME/.local/bin:"* && "$current_path" != *":$HOME/.local/bin:"* && "$current_path" != *":$HOME/.local/bin" ]]; then
-            current_path="$HOME/.local/bin:$current_path"
-        fi
-        echo "--setenv"
-        echo "PATH"
-        echo "$current_path"
-
-        # LAUNCHER_EXPORTS
-        if [[ ${#LAUNCHER_EXPORTS[@]} -gt 0 ]]; then
-            for exp in "${LAUNCHER_EXPORTS[@]}"; do
-                if [[ -n "$exp" ]]; then
-                    local key="${exp%%=*}"
-                    local val="${exp#*=}"
-                    echo "--setenv"
-                    echo "$key"
-                    echo "$val"
-                fi
-            done
-        fi
-
-        # Host device sharing / isolation
-        if [[ "$disable_hardware" == "true" || "$disable_hardware" == "1" ]]; then
-            echo "--dev"
-            echo "/dev"
-            if [[ "$can_access_kvm" == "true" ]]; then
-                echo "--dev-bind"
-                echo "/dev/kvm"
-                echo "/dev/kvm"
-            fi
-        else
-            echo "--dev-bind"
-            echo "/dev"
-            echo "/dev"
-        fi
-        # Podman socket forwarding
-        if [[ "$disable_user_podman" != "true" && "$disable_user_podman" != "1" ]]; then
-            if [[ -S "$host_run_user/podman/podman.sock" ]]; then
-                echo "--bind-try"
-                echo "$host_run_user/podman/podman.sock"
-                echo "$host_run_user/podman/podman.sock"
-                echo "--setenv"
-                echo "CONTAINER_HOST"
-                echo "unix://$host_run_user/podman/podman.sock"
-            fi
-        fi
-
-        # IPC/PID sharing / isolation
-        if [[ "$disable_ipc_share" == "true" || "$disable_ipc_share" == "1" ]]; then
-            if [[ "$disable_pid_share" == "true" || "$disable_pid_share" == "1" ]]; then
-                echo "--unshare-all"
-            else
-                echo "--unshare-user"
-                echo "--unshare-ipc"
-                echo "--unshare-net"
-                echo "--unshare-uts"
-                echo "--unshare-cgroup-try"
-            fi
-        else
-            if [[ "$disable_pid_share" == "true" || "$disable_pid_share" == "1" ]]; then
-                echo "--unshare-user"
-                echo "--unshare-pid"
-                echo "--unshare-net"
-                echo "--unshare-uts"
-                echo "--unshare-cgroup-try"
-            else
-                echo "--unshare-user"
-                echo "--unshare-net"
-                echo "--unshare-uts"
-                echo "--unshare-cgroup-try"
-            fi
-        fi
-
-        # Net is shared
-        echo "--share-net"
-
-        # GUI displays (X11 / Xwayland)
-        local allow_xauth="false"
-        if [[ "$disable_x11" != "true" && "$disable_x11" != "1" ]]; then
-            if [[ -n "$display" ]]; then
-                echo "--setenv"
-                echo "DISPLAY"
-                echo "$display"
-            fi
-            if [[ -n "$xauthority" && -f "$xauthority" ]]; then
-                if [[ "$xauth_is_xwayland" == "true" ]]; then
-                    if [[ "$disable_wayland" != "true" && "$disable_wayland" != "1" && "$disable_xdg_runtime" != "true" && "$disable_xdg_runtime" != "1" ]]; then
-                        allow_xauth="true"
-                    fi
-                else
-                    allow_xauth="true"
-                fi
-            fi
-            if [[ "$allow_xauth" == "true" ]]; then
-                echo "--setenv"
-                echo "XAUTHORITY"
-                echo "$xauthority"
-                echo "--ro-bind"
-                echo "$xauthority"
-                echo "$xauthority"
-            fi
-            if [[ (-n "$display" || "$allow_xauth" == "true") && -d "/tmp/.X11-unix" ]]; then
-                echo "--ro-bind-try"
-                echo "/tmp/.X11-unix"
-                echo "/tmp/.X11-unix"
-            fi
-        fi
-
-        # Wayland, Audio, DBus (selective runtime mounting or full runtime under --all-access)
-        if [[ "$allow_all_access" == "true" ]]; then
-            local run_dir="${xdg_runtime_dir:-$host_run_user}"
-            if [[ -d "$host_run_user" ]]; then
-                echo "--bind"
-                echo "$host_run_user"
-                echo "$host_run_user"
-            fi
-            if [[ -n "$xdg_runtime_dir" && "$xdg_runtime_dir" != "$host_run_user" && -d "$xdg_runtime_dir" ]]; then
-                echo "--bind"
-                echo "$xdg_runtime_dir"
-                echo "$xdg_runtime_dir"
-            fi
-            echo "--setenv"
-            echo "XDG_RUNTIME_DIR"
-            echo "$run_dir"
-        elif [[ "$disable_xdg_runtime" != "true" && "$disable_xdg_runtime" != "1" && -n "$xdg_runtime_dir" && -d "$xdg_runtime_dir" ]]; then
-            echo "--tmpfs"
-            echo "$xdg_runtime_dir"
-            echo "--setenv"
-            echo "XDG_RUNTIME_DIR"
-            echo "$xdg_runtime_dir"
-
-            # Wayland
-            if [[ "$disable_wayland" != "true" && "$disable_wayland" != "1" ]]; then
-                local wl_display="${WAYLAND_DISPLAY:-wayland-0}"
-                if [[ -e "$xdg_runtime_dir/$wl_display" ]]; then
-                    echo "--bind"
-                    echo "$xdg_runtime_dir/$wl_display"
-                    echo "$xdg_runtime_dir/$wl_display"
-                fi
-                if [[ -e "$xdg_runtime_dir/${wl_display}.lock" ]]; then
-                    echo "--bind"
-                    echo "$xdg_runtime_dir/${wl_display}.lock"
-                    echo "$xdg_runtime_dir/${wl_display}.lock"
-                fi
-                if [[ "$disable_x11" != "true" && "$disable_x11" != "1" ]]; then
-                    local old_nullglob
-                    old_nullglob=$(shopt -p nullglob || true)
-                    shopt -s nullglob
-                    for auth_file in "$xdg_runtime_dir"/.mutter-Xwaylandauth*; do
-                        if [[ "$auth_file" != "$xauthority" || "$allow_xauth" != "true" ]]; then
-                            echo "--bind"
-                            echo "$auth_file"
-                            echo "$auth_file"
-                        fi
-                    done
-                    eval "$old_nullglob"
-                fi
-            fi
-
-            # Audio
-            if [[ "$disable_audio" != "true" && "$disable_audio" != "1" ]]; then
-                for item in pipewire-0 pipewire-0.lock pipewire-0-manager pipewire-0-manager.lock pulse; do
-                    if [[ -e "$xdg_runtime_dir/$item" ]]; then
-                        echo "--bind"
-                        echo "$xdg_runtime_dir/$item"
-                        echo "$xdg_runtime_dir/$item"
-                    fi
-                done
-                if [[ "$host_run_user" != "$xdg_runtime_dir" && -d "$host_run_user/pulse" ]]; then
-                    echo "--bind"
-                    echo "$host_run_user/pulse"
-                    echo "$host_run_user/pulse"
-                fi
-            fi
-
-            # DBus
-            if [[ "$disable_dbus" != "true" && "$disable_dbus" != "1" ]]; then
-                if [[ -e "$xdg_runtime_dir/bus" ]]; then
-                    echo "--bind"
-                    echo "$xdg_runtime_dir/bus"
-                    echo "$xdg_runtime_dir/bus"
-                fi
-                if [[ "$disable_systemd" != "true" && "$disable_systemd" != "1" && -d "$xdg_runtime_dir/systemd" ]]; then
-                    echo "--bind"
-                    echo "$xdg_runtime_dir/systemd"
-                    echo "$xdg_runtime_dir/systemd"
-                fi
-            fi
-        fi
-        # System D-Bus socket for privilege escalation / systemd-run
-        if [[ "$disable_dbus" != "true" && "$disable_dbus" != "1" && -e "/run/dbus/system_bus_socket" ]]; then
-            echo "--ro-bind-try"
-            echo "/run/dbus/system_bus_socket"
-            echo "/run/dbus/system_bus_socket"
-        fi
-
-        # SSH agent forwarding
-        if [[ "$disable_ssh_auth" != "true" && "$disable_ssh_auth" != "1" && -n "$ssh_auth_sock" && -S "$ssh_auth_sock" ]]; then
-            echo "--setenv"
-            echo "SSH_AUTH_SOCK"
-            echo "$ssh_auth_sock"
-            local ssh_sock_dir
-            ssh_sock_dir=$(dirname "$ssh_auth_sock")
-            local ssh_already_bound="false"
-            if [[ "$allow_all_access" == "true" ]]; then
-                if [[ "$ssh_auth_sock" == "$host_run_user"/* || (-n "$xdg_runtime_dir" && "$ssh_auth_sock" == "$xdg_runtime_dir"/*) ]]; then
-                    ssh_already_bound="true"
-                fi
-            fi
-            if [[ "$ssh_already_bound" != "true" ]]; then
-                if [[ -n "$ssh_sock_dir" && "$ssh_sock_dir" != "/" && "$ssh_sock_dir" != "." ]]; then
-                    echo "--dir"
-                    echo "$ssh_sock_dir"
-                fi
-                echo "--bind"
-                echo "$ssh_auth_sock"
-                echo "$ssh_auth_sock"
-            fi
-        fi
-
-        # KeePassXC BrowserServer socket forwarding
-        if [[ "$disable_keepassxc_browser_socket" != "true" && "$disable_keepassxc_browser_socket" != "1" ]]; then
-            if [[ -n "$kpxc_browser_sock" ]]; then
-                echo "--setenv"
-                echo "KEEPASSXC_BROWSER_SOCKET_PATH"
-                echo "$kpxc_browser_sock"
-                local kpxc_already_bound="false"
-                if [[ "$allow_all_access" == "true" ]]; then
-                    if [[ "$kpxc_browser_sock" == "$host_run_user"/* || (-n "$xdg_runtime_dir" && "$kpxc_browser_sock" == "$xdg_runtime_dir"/*) ]]; then
-                        kpxc_already_bound="true"
-                    fi
-                fi
-                if [[ "$kpxc_already_bound" != "true" ]]; then
-                    local kpxc_sock_dir
-                    kpxc_sock_dir=$(dirname "$kpxc_browser_sock")
-                    if [[ -n "$kpxc_sock_dir" && "$kpxc_sock_dir" != "/" && "$kpxc_sock_dir" != "." ]]; then
-                        echo "--dir"
-                        echo "$kpxc_sock_dir"
-                    fi
-                    echo "--bind"
-                    echo "$kpxc_browser_sock"
-                    echo "$kpxc_browser_sock"
-                    if [[ -n "$kpxc_symlink_sock" && "$kpxc_symlink_sock" != "$kpxc_browser_sock" ]]; then
-                        local kpxc_symlink_dir
-                        kpxc_symlink_dir=$(dirname "$kpxc_symlink_sock")
-                        if [[ -n "$kpxc_symlink_dir" && "$kpxc_symlink_dir" != "/" && "$kpxc_symlink_dir" != "." ]]; then
-                            echo "--dir"
-                            echo "$kpxc_symlink_dir"
-                        fi
-                        echo "--bind"
-                        echo "$kpxc_symlink_sock"
-                        echo "$kpxc_symlink_sock"
-                    fi
-                fi
-            fi
-        fi
-
-        # Real host home mount
-        if [[ "$allow_all_access" == "true" ]]; then
-            echo "--bind"
-            echo "$host_real_home"
-            echo "$HOME/real_home"
-            echo "--setenv"
-            echo "REAL_HOME"
-            echo "$HOME/real_home"
-        fi
-        # LAUNCHER_PRIVATE_MOUNTS
-        for m in $launcher_private_mounts; do
-            if [[ -n "$m" ]]; then
-                local mount_path
-                if [[ "$m" == /* || "$m" == ~* || "$m" == %h* ]]; then
-                    mount_path=$(resolve_path "$m")
-                else
-                    mount_path=$(resolve_path "$launcher_private_basepath/$m")
-                fi
-                mkdir -p "$mount_path" || true
-                if [[ "$mount_path" == "$HOME"/* ]]; then
-                    local rel_target="${mount_path#"$HOME"/}"
-                    local real_target_path="$persistent_home/$rel_target"
-                    if [[ -L "$real_target_path" ]]; then
-                        rm -f "$real_target_path"
-                    fi
-                    mkdir -p "$real_target_path" 2>/dev/null || true
-                fi
-                echo "--bind"
-                echo "$mount_path"
-                echo "$mount_path"
-            fi
-        done
-
-        # LAUNCHER_SANDBOX_MOUNTS
-        for m in $launcher_sandbox_mounts; do
-            if [[ -n "$m" ]]; then
-                local sandbox_name="${m%%/*}"
-                local subpath="${m#*/}"
-                mkdir -p "$HOME/.local/sandbox/${sandbox_name}/${subpath}"
-                mkdir -p "$persistent_home/${subpath}"
-                echo "--bind"
-                echo "$HOME/.local/sandbox/${sandbox_name}/${subpath}"
-                echo "$HOME/${subpath}"
-            fi
-        done
-
-        # LAUNCHER_EXTRA_MOUNTS
-        for m in $launcher_extra_mounts; do
-            if [[ -n "$m" ]]; then
-                local host_path="${m%%:*}"
-                local sandbox_path="${m#*:}"
-                host_path="${host_path//%h/$HOME}"
-                host_path="${host_path//\~/$HOME}"
-                host_path="${host_path//\$HOME/$HOME}"
-
-                local target_path
-                if [[ "$sandbox_path" == /* ]]; then
-                    target_path="$sandbox_path"
-                else
-                    target_path="$HOME/$sandbox_path"
-                fi
-
-                mkdir -p "$host_path" || true
-
-                # Ensure the mount point exists in the persistent home on host
-                if [[ "$target_path" == "$HOME"/* ]]; then
-                    local rel_target="${target_path#"$HOME"/}"
-                    local real_target_path="$persistent_home/$rel_target"
-                    if [[ -L "$real_target_path" ]]; then
-                        rm -f "$real_target_path"
-                    fi
-                    mkdir -p "$real_target_path" 2>/dev/null || true
-                fi
-
-                echo "--bind"
-                echo "$host_path"
-                echo "$target_path"
-            fi
-        done
-    fi
-}
-
-# Helper: Run Sandbox (using systemd-run or bwrap)
-run_sandbox() {
-    # Initialize sandbox directories if missing
-    initialize_sandbox
-
-    # Determine execution engine
-    local run_engine="bwrap"
-    if [[ "${LAUNCHER_ENGINE:-auto}" == "systemd" ]]; then
-        if ! is_systemd_running; then
-            echo "Error: systemd user manager is not reachable but LAUNCHER_ENGINE=systemd was set." >&2
-            exit 1
-        fi
-        run_engine="systemd"
-    elif [[ "${LAUNCHER_ENGINE:-auto}" == "bwrap" ]]; then
-        run_engine="bwrap"
-    else
-        if is_systemd_running; then
-            run_engine="systemd"
-        fi
-    fi
-
-    # Determine target working directory inside the sandbox
-    local cwd
-    cwd="$(pwd)"
-    local target_cwd=""
-    local is_mounted=false
-    local rel_path=""
-
-    # 1. Check if CWD is under persistent_home
-    if is_under "$cwd" "$persistent_home"; then
-        is_mounted=true
-        rel_path=$(realpath --relative-to="$persistent_home" "$cwd" 2>/dev/null || echo "")
-        if [[ "$rel_path" == "." || -z "$rel_path" ]]; then
-            target_cwd="$HOME"
-        else
-            target_cwd="$HOME/$rel_path"
-        fi
-    # 2. Check if CWD is under work_dir
-    elif is_under "$cwd" "$work_dir"; then
-        is_mounted=true
-        rel_path=$(realpath --relative-to="$work_dir" "$cwd" 2>/dev/null || echo "")
-        if [[ "$rel_path" == "." || -z "$rel_path" ]]; then
-            target_cwd="$work_dir"
-        else
-            target_cwd="$work_dir/$rel_path"
-        fi
-    fi
-
-    # 3. Check extra mounts
-    if [[ "$is_mounted" == "false" ]]; then
-        local launcher_extra_mounts="${LAUNCHER_EXTRA_MOUNTS:-$DEFAULT_LAUNCHER_EXTRA_MOUNTS}"
-        for m in $launcher_extra_mounts; do
-            if [[ -n "$m" ]]; then
-                local host_path="${m%%:*}"
-                host_path="${host_path//%h/$HOME}"
-                host_path="${host_path//\~/$HOME}"
-                host_path="${host_path//\$HOME/$HOME}"
-                if is_under "$cwd" "$host_path"; then
-                    is_mounted=true
-                    rel_path=$(realpath --relative-to="$host_path" "$cwd" 2>/dev/null || echo "")
-
-                    local sandbox_path="${m#*:}"
-                    local target_base
-                    if [[ "$sandbox_path" == /* ]]; then
-                        target_base="$sandbox_path"
-                    else
-                        target_base="$HOME/$sandbox_path"
-                    fi
-
-                    if [[ "$rel_path" == "." || -z "$rel_path" ]]; then
-                        target_cwd="$target_base"
-                    else
-                        target_cwd="$target_base/$rel_path"
-                    fi
-                    break
-                fi
-            fi
-        done
-    fi
-
-    # Check sandbox mounts
-    if [[ "$is_mounted" == "false" ]]; then
-        local launcher_sandbox_mounts="${LAUNCHER_SANDBOX_MOUNTS:-$DEFAULT_LAUNCHER_SANDBOX_MOUNTS}"
-        for m in $launcher_sandbox_mounts; do
-            if [[ -n "$m" ]]; then
-                local sandbox_name="${m%%/*}"
-                local subpath="${m#*/}"
-                local host_sandbox_path="$HOME/.local/sandbox/${sandbox_name}/${subpath}"
-                if is_under "$cwd" "$host_sandbox_path"; then
-                    is_mounted=true
-                    rel_path=$(realpath --relative-to="$host_sandbox_path" "$cwd" 2>/dev/null || echo "")
-                    local target_base="$HOME/${subpath}"
-                    if [[ "$rel_path" == "." || -z "$rel_path" ]]; then
-                        target_cwd="$target_base"
-                    else
-                        target_cwd="$target_base/$rel_path"
-                    fi
-                    break
-                fi
-            fi
-        done
-    fi
-
-    # 4. Check private mounts
-    if [[ "$is_mounted" == "false" ]]; then
-        local launcher_private_mounts="${LAUNCHER_PRIVATE_MOUNTS:-$DEFAULT_LAUNCHER_PRIVATE_MOUNTS}"
-        local launcher_private_basepath
-        launcher_private_basepath=$(resolve_path "${LAUNCHER_PRIVATE_MOUNTS_BASEPATH:-${LAUNCHER_PRIVATE_BASEPATH:-$DEFAULT_LAUNCHER_PRIVATE_BASEPATH}}")
-        for m in $launcher_private_mounts; do
-            if [[ -n "$m" ]]; then
-                local mount_path
-                if [[ "$m" == /* || "$m" == ~* || "$m" == %h* ]]; then
-                    mount_path=$(resolve_path "$m")
-                else
-                    mount_path=$(resolve_path "$launcher_private_basepath/$m")
-                fi
-                if is_under "$cwd" "$mount_path"; then
-                    is_mounted=true
-                    rel_path=$(realpath --relative-to="$mount_path" "$cwd" 2>/dev/null || echo "")
-                    if [[ "$rel_path" == "." || -z "$rel_path" ]]; then
-                        target_cwd="$mount_path"
-                    else
-                        target_cwd="$mount_path/$rel_path"
-                    fi
-                    break
-                fi
-            fi
-        done
-    fi
-
-    # 5. Check custom bind paths
-    if [[ "$is_mounted" == "false" && -n "${SANDBOX_BIND_PATHS:-}" ]]; then
-        IFS=':' read -ra paths <<<"$SANDBOX_BIND_PATHS"
-        for p in "${paths[@]}"; do
-            if [[ -n "$p" ]] && is_under "$cwd" "$p"; then
-                is_mounted=true
-                rel_path=$(realpath --relative-to="$p" "$cwd" 2>/dev/null || echo "")
-                if [[ "$rel_path" == "." || -z "$rel_path" ]]; then
-                    target_cwd="$p"
-                else
-                    target_cwd="$p/$rel_path"
-                fi
-                break
-            fi
-        done
-    fi
-
-    # 6. If not mounted, check if CWD is under HOME
-    if [[ "$is_mounted" == "false" ]]; then
-        local real_home
-        real_home="$(realpath "$HOME")"
-        local real_cwd
-        real_cwd="$(realpath "$cwd")"
-        rel_path=$(realpath --relative-to="$real_home" "$real_cwd" 2>/dev/null || echo "")
-
-        if [[ -n "$rel_path" && "$rel_path" != ..* ]]; then
-            if [[ "$rel_path" == "." || -z "$rel_path" ]]; then
-                target_cwd="$HOME"
-            else
-                target_cwd="$HOME/$rel_path"
-            fi
-
-            local check_host_dir="$persistent_home"
-            if [[ "$rel_path" != "." && -n "$rel_path" ]]; then
-                check_host_dir="$persistent_home/$rel_path"
-            fi
-
-            if [[ ! -d "$check_host_dir" ]]; then
-                if [[ "${_LAUNCHER_ALL_ACCESS:-false}" == "true" ]]; then
-                    if [[ "$rel_path" == "." || -z "$rel_path" ]]; then
-                        target_cwd="$HOME/real_home"
-                    else
-                        target_cwd="$HOME/real_home/$rel_path"
-                    fi
-                else
-                    echo "Warning: Current working directory '$cwd' is mapped to '$target_cwd' inside the sandbox, which does not exist." >&2
-                    echo "This will likely cause the sandbox execution to fail." >&2
-                fi
-            fi
-        else
-            # Outside HOME
-            target_cwd="$cwd"
-        fi
-    fi
-
-    if [[ -z "$target_cwd" ]]; then
-        target_cwd="$HOME"
-    fi
-
-    # Construct cmd_args with LAUNCHER_APP_FLAGS if defined
-    local cmd_args=()
-    if [[ $# -gt 0 ]]; then
-        local binary="$1"
-        shift
-        cmd_args+=("$binary")
-        if [[ -n "${LAUNCHER_APP_FLAGS:-}" ]]; then
-            eval "cmd_args+=(${LAUNCHER_APP_FLAGS})"
-        fi
-        cmd_args+=("$@")
-    fi
-
-    if [[ "$run_engine" == "systemd" ]]; then
-        # 1. Run via systemd-run (transient scope/service)
-        local systemd_opts=(
-            --user
-            --pty
-            --wait
-            --collect
-            --quiet
-            -p "Type=exec"
+def load_config(app_name: str) -> SandboxConfig:
+    """Load ~/.config/systemd/user/<app_name>.yml (or legacy .env fallback, or defaults)."""
+    yml_path = systemd_user_dir() / f"{app_name}.yml"
+    if yml_path.is_file():
+        return parse_yaml_config(
+            _yaml_load(yml_path.read_text(encoding="utf-8")), app_name, yml_path
         )
-        # Load configs from build_sandbox_config
-        while IFS= read -r prop; do
-            if [[ -n "$prop" ]]; then
-                systemd_opts+=(-p "$prop")
-            fi
-        done < <(build_sandbox_config systemd "$target_cwd")
-        echo "Executing sandbox using systemd-run: ${cmd_args[*]}"
-        systemd-run "${systemd_opts[@]}" -- "${cmd_args[@]}"
-    else
-        # 2. Run via bubblewrap
-        # Ensure bubblewrap is installed on the host
-        if ! command -v bwrap >/dev/null 2>&1; then
-            echo "Error: bubblewrap (bwrap) is not installed or not in PATH." >&2
-            exit 1
-        fi
-
-        local bwrap_args=()
-        while IFS= read -r arg; do
-            if [[ -n "$arg" ]]; then
-                bwrap_args+=("$arg")
-            fi
-        done < <(build_sandbox_config bwrap)
-
-        # Add chdir to current working directory
-        bwrap_args+=(--chdir "$target_cwd")
-        echo "Executing sandbox using bwrap: ${cmd_args[*]}"
-        bwrap "${bwrap_args[@]}" -- "${cmd_args[@]}"
-    fi
-}
-
-# Command: Install launcher, symlink, and desktop entries
-cmd_install() {
-    local no_git_config=false
-    local new_config=false
-    local new_config_from=""
-    local install_source_dir=""
-    local no_start=false
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-        --no-git-config) no_git_config=true ;;
-        --new-config) new_config=true ;;
-        --new-config-from)
-            shift
-            if [[ $# -eq 0 ]]; then
-                echo "Error: --new-config-from requires a directory or file path argument." >&2
-                exit 1
-            fi
-            local raw_config_path="$1"
-            if [[ -d "$raw_config_path" ]]; then
-                local candidate_env="$raw_config_path/${app_name}.env"
-                if [[ ! -f "$candidate_env" || ! -r "$candidate_env" ]]; then
-                    echo "Error: --new-config-from directory '$raw_config_path' does not contain readable '${app_name}.env'." >&2
-                    exit 1
-                fi
-                new_config_from="$candidate_env"
-                install_source_dir="$(realpath "$raw_config_path")"
-            elif [[ -f "$raw_config_path" && -r "$raw_config_path" ]]; then
-                new_config_from="$raw_config_path"
-                install_source_dir="$(realpath "$(dirname "$raw_config_path")")"
-            else
-                echo "Error: --new-config-from path '$raw_config_path' does not exist or is not readable." >&2
-                exit 1
-            fi
-            ;;
-        --no-start) no_start=true ;;
-        esac
-        shift
-    done
-
-    # --new-config and --new-config-from are mutually exclusive
-    if [[ "$new_config" == "true" && -n "$new_config_from" ]]; then
-        echo "Error: --new-config and --new-config-from are mutually exclusive." >&2
-        exit 1
-    fi
-
-    local bin_dir="$HOME/.local/bin"
-    local script_target="$bin_dir/$LAUNCHER_NAME"
-    local symlink_target="$bin_dir/$app_name"
-
-    echo "Installing Sandbox Launcher for '$app_name'..."
-
-    # Initialize sandbox directories
-    initialize_sandbox
-
-    # Copy .gitconfig from host if it exists and is missing in sandbox home
-    if [[ "$no_git_config" == "false" ]]; then
-        if [[ -f "$HOME/.gitconfig" && ! -f "$persistent_home/.gitconfig" ]]; then
-            echo "Copying .gitconfig to $persistent_home/.gitconfig..."
-            cp "$HOME/.gitconfig" "$persistent_home/.gitconfig"
-        fi
-    fi
-
-    # Generic default project initialization
-    if [[ "${LAUNCHER_INIT_DEFAULT_PROJECT:-$DEFAULT_LAUNCHER_INIT_DEFAULT_PROJECT}" == "true" || "${LAUNCHER_INIT_DEFAULT_PROJECT:-$DEFAULT_LAUNCHER_INIT_DEFAULT_PROJECT}" == "1" ]]; then
-        local default_project="$work_dir/default"
-        mkdir -p "$default_project"
-        if [[ ! -d "$default_project/.git" ]]; then
-            git -C "$default_project" init
-        fi
-    fi
-
-    # Ensure local bin directory exists
-    mkdir -p "$bin_dir"
-
-    # Copy launcher script itself to user local bin if called from elsewhere
-    local current_script
-    current_script="$(realpath "$0")"
-
-    if [[ "$current_script" != "$(realpath "$script_target" 2>/dev/null)" ]]; then
-        echo "Copying launcher script to $script_target..."
-        cp "$current_script" "$script_target"
-        chmod +x "$script_target"
-    fi
-
-    # Create symlink if it does not exist yet
-    if [[ ! -e "$symlink_target" && ! -L "$symlink_target" ]]; then
-        echo "Creating symlink $symlink_target -> $LAUNCHER_NAME..."
-        ln -s "$LAUNCHER_NAME" "$symlink_target"
-    else
-        echo "Symlink/file already exists at $symlink_target (skipping creation)."
-    fi
-
-    # Create or copy environment configuration file
-    if [[ -n "$new_config_from" ]]; then
-        echo "Copying environment file from $new_config_from to $env_file..."
-        mkdir -p "$(dirname "$env_file")"
-        cp "$new_config_from" "$env_file"
-        chmod 600 "$env_file"
-
-        if [[ -n "$install_source_dir" ]]; then
-            if grep -q "^LAUNCHER_INSTALL_SOURCE=" "$env_file" 2>/dev/null; then
-                sed -i "s|^LAUNCHER_INSTALL_SOURCE=.*|LAUNCHER_INSTALL_SOURCE=\"$install_source_dir\"|" "$env_file"
-            else
-                echo -e "\nLAUNCHER_INSTALL_SOURCE=\"$install_source_dir\"" >>"$env_file"
-            fi
-        fi
-
-        # Re-source environment to load freshly copied settings
-        init_app_vars "$app_name"
-    elif [[ "$new_config" == "true" || ! -f "$env_file" ]]; then
-        echo "Creating environment file at $env_file..."
-        mkdir -p "$(dirname "$env_file")"
-        cat >"$env_file" <<EOF
-# env configuration for $app_name
-# This file is loaded by the sandbox launcher.
-
-# --- Execution Options ---
-# Configures the execution engine (auto, systemd, bwrap).
-# Set to 'systemd' to force cgroups containment or 'bwrap' to force bubblewrap container.
-# LAUNCHER_ENGINE="${DEFAULT_LAUNCHER_ENGINE}"
-
-# --- Hardening / Feature Flags (set to true to disable) ---
-# DISABLE_XDG_RUNTIME="${DEFAULT_DISABLE_XDG_RUNTIME}"   # Disable XDG runtime directory (Wayland, DBus, audio)
-# DISABLE_SSH_AUTH="${DEFAULT_DISABLE_SSH_AUTH}"      # Disable SSH agent forwarding
-# DISABLE_WAYLAND="${DEFAULT_DISABLE_WAYLAND}"       # Disable Wayland display access
-# DISABLE_X11="${DEFAULT_DISABLE_X11}"           # Disable X11/Xwayland display access
-# DISABLE_AUDIO="${DEFAULT_DISABLE_AUDIO}"         # Disable audio playback/recording
-# DISABLE_DBUS="${DEFAULT_DISABLE_DBUS}"          # Disable DBus session bus communication
-# DISABLE_SYSTEMD="${DEFAULT_DISABLE_SYSTEMD}"       # Disable systemd user manager socket communication (auto-disabled if DBus disabled)
-# DISABLE_KEEPASSXC_BROWSER_SOCKET="${DEFAULT_DISABLE_KEEPASSXC_BROWSER_SOCKET}" # Disable KeePassXC browser integration socket forwarding
-# DISABLE_USER_PODMAN="${DEFAULT_DISABLE_USER_PODMAN}"   # Disable user podman in sandbox (set to false to enable)
-
-# --- Namespace & Hardware Containment (set to true to isolate, false to share) ---
-# DISABLE_HARDWARE="${DEFAULT_DISABLE_HARDWARE}"     # Isolate host GPU/DRI devices (set to true to run headless)
-# DISABLE_IPC_SHARE="${DEFAULT_DISABLE_IPC_SHARE}"     # Isolate IPC namespace (set to false for GPU/ROCm hardware)
-# DISABLE_PID_SHARE="${DEFAULT_DISABLE_PID_SHARE}"     # Isolate PID namespace (set to false to share host PIDs, to enable trace or inspect of child processes)
-
-# --- Path / Directory Mounts ---
-# LAUNCHER_PRIVATE_BASEPATH="${DEFAULT_LAUNCHER_PRIVATE_BASEPATH}"
-# LAUNCHER_PRIVATE_MOUNTS="${DEFAULT_LAUNCHER_PRIVATE_MOUNTS}"
-# LAUNCHER_SANDBOX_MOUNTS="${DEFAULT_LAUNCHER_SANDBOX_MOUNTS}"
-# LAUNCHER_EXTRA_MOUNTS="${DEFAULT_LAUNCHER_EXTRA_MOUNTS}"
-
-# --- Desktop / GUI Integration ---
-# LAUNCHER_GUI="${DEFAULT_LAUNCHER_GUI}"            # Set to true to enable generating a desktop entry (.desktop file)
-# LAUNCHER_GUI_NAME="${DEFAULT_LAUNCHER_GUI_NAME}"
-# LAUNCHER_GUI_COMMENT="${DEFAULT_LAUNCHER_GUI_COMMENT}"
-# LAUNCHER_GUI_ICON="${DEFAULT_LAUNCHER_GUI_ICON}"
-# LAUNCHER_GUI_CATEGORIES="${DEFAULT_LAUNCHER_GUI_CATEGORIES}"
-# LAUNCHER_GUI_TERMINAL="${DEFAULT_LAUNCHER_GUI_TERMINAL}"
-
-# --- Application Startup Options ---
-# LAUNCHER_APP_FLAGS="${DEFAULT_LAUNCHER_APP_FLAGS}"     # Extra flags appended to binary (e.g. '--no-sandbox' for Electron)
-# LAUNCHER_DEFAULT_ARGS="${DEFAULT_LAUNCHER_DEFAULT_ARGS}"   # Default args passed if none are provided (e.g. '\$work_dir/default')
-# LAUNCHER_INIT_DEFAULT_PROJECT="${DEFAULT_LAUNCHER_INIT_DEFAULT_PROJECT}" # Set to true to run 'git init' on the default project workspace
-
-# --- Service & Sidecar Options ---
-# Set LAUNCHER_SERVICE_ENABLED="true" to enable background systemd service execution.
-# Example launcher service command that outputs environment exports and waits until stopped:
-# LAUNCHER_SERVICE_CMD="bash"
-# LAUNCHER_SERVICE_ARGS='-c "export; exec sleep infinity"'
-LAUNCHER_SERVICE_ENABLED="${DEFAULT_LAUNCHER_SERVICE_ENABLED}"
-# LAUNCHER_SERVICE_GUI="${DEFAULT_LAUNCHER_SERVICE_GUI}" # Set to true to pass fixed Wayland/X11 sockets to the systemd service
-LAUNCHER_SERVICE_CMD="${DEFAULT_LAUNCHER_SERVICE_CMD}"
-LAUNCHER_SERVICE_ARGS="${DEFAULT_LAUNCHER_SERVICE_ARGS}"
-LAUNCHER_SIDECARS="${DEFAULT_LAUNCHER_SIDECARS}"
-LAUNCHER_SIDECAR_SLEEP_CMD="${DEFAULT_LAUNCHER_SIDECAR_SLEEP_CMD}"
-LAUNCHER_SIDECAR_SLEEP_ARGS="${DEFAULT_LAUNCHER_SIDECAR_SLEEP_ARGS}"
-
-# --- Environment Variable Exports ---
-# List of environment variables to export into the sandbox environment
-# LAUNCHER_EXPORTS=(
-#   'OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true'
-# )
-
-
-# --- Install/Uninstall Hooks ---
-# Array of bash commands executed during install. Must be idempotent — should recreate everything needed as if it were a fresh install.
-# LAUNCHER_INSTALL_CMDS=(
-#   'cp /path/to/source \$HOME/.local/whatever'
-# )
-# Array of bash commands executed during uninstall. Should clean up any files/directories created by LAUNCHER_INSTALL_CMDS.
-# LAUNCHER_UNINSTALL_CMDS=(
-#   'rm -f \$HOME/.local/whatever'
-# )
-
-EOF
-        chmod 600 "$env_file"
-
-        # Re-source environment to load freshly created settings
-        init_app_vars "$app_name"
-    fi
-
-    # GUI / Desktop Entry support
-    local app_dir="$HOME/.local/share/applications"
-    local desktop_file="$app_dir/$app_name.desktop"
-
-    if [[ "${LAUNCHER_GUI:-$DEFAULT_LAUNCHER_GUI}" == "true" || "${LAUNCHER_GUI:-$DEFAULT_LAUNCHER_GUI}" == "1" ]]; then
-        echo "Creating desktop entry for '$app_name' at $desktop_file..."
-        mkdir -p "$app_dir"
-
-        local gui_name="${LAUNCHER_GUI_NAME:-${app_name^}}"
-        local gui_comment="${LAUNCHER_GUI_COMMENT:-$DEFAULT_LAUNCHER_GUI_COMMENT}"
-        local gui_icon="${LAUNCHER_GUI_ICON:-$app_name}"
-        local gui_categories="${LAUNCHER_GUI_CATEGORIES:-$DEFAULT_LAUNCHER_GUI_CATEGORIES}"
-        local gui_terminal="${LAUNCHER_GUI_TERMINAL:-$DEFAULT_LAUNCHER_GUI_TERMINAL}"
-
-        cat <<EOF >"$desktop_file"
-[Desktop Entry]
-Type=Application
-Name=$gui_name
-Comment=$gui_comment
-Exec=$symlink_target %F
-TryExec=$symlink_target
-Icon=$gui_icon
-Terminal=$gui_terminal
-Categories=$gui_categories
-StartupNotify=true
-EOF
-        chmod 644 "$desktop_file"
-    else
-        if [[ -f "$desktop_file" ]]; then
-            echo "Removing desktop entry (LAUNCHER_GUI is not enabled)..."
-            rm -f "$desktop_file"
-        fi
-    fi
-
-    # Generate systemd user service file
-    write_service_file
-
-    # Execute LAUNCHER_INSTALL_CMDS inside sandbox if defined
-    if [[ -n "${LAUNCHER_INSTALL_CMDS[*]:-}" ]]; then
-        echo "Running LAUNCHER_INSTALL_CMDS inside sandbox..."
-        for install_cmd in "${LAUNCHER_INSTALL_CMDS[@]}"; do
-            if [[ -n "$install_cmd" ]]; then
-                echo "--> Sandbox install command: $install_cmd"
-                if ! run_sandbox /bin/bash -c "$install_cmd"; then
-                    echo "Warning: LAUNCHER_INSTALL_CMDS command failed: $install_cmd" >&2
-                fi
-            fi
-        done
-    fi
-
-    if is_systemd_running; then
-        if [[ "${LAUNCHER_SERVICE_ENABLED:-false}" == "true" || "${LAUNCHER_SERVICE_ENABLED:-false}" == "1" ]]; then
-            echo "Reloading systemd and enabling service..."
-            systemctl --user enable "${SERVICE_NAME}.service" || true
-
-            if [[ "$no_start" == "true" ]]; then
-                echo "Stopping service if running (--no-start specified)..."
-                systemctl --user stop "${SERVICE_NAME}.service" || true
-            else
-                echo "Starting service automatically..."
-                systemctl --user restart "${SERVICE_NAME}.service" || true
-            fi
-        fi
-    else
-        echo "Systemd user manager is not running/available in this environment. Skipping systemd service activation."
-    fi
-
-    echo "Installation complete!"
-    echo "Sandbox home directory: $persistent_home"
-    echo "Sandbox environment file: $env_file"
-    echo "Sandbox workspace: $work_dir"
-}
-
-# Helper: Generate systemd user service file contents
-write_service_file() {
-    local target_cwd="$work_dir"
-
-    echo "Generating systemd user service for '$app_name' at $SERVICE_FILE..."
-    mkdir -p "$(dirname "$SERVICE_FILE")"
-
-    local service_cmd="${LAUNCHER_SERVICE_CMD:-$DEFAULT_LAUNCHER_SERVICE_CMD}"
-    local service_args="${LAUNCHER_SERVICE_ARGS:-$DEFAULT_LAUNCHER_SERVICE_ARGS}"
-    local sidecars_val="${LAUNCHER_SIDECARS:-}"
-    sidecars_val="${sidecars_val//;/ }"
-    sidecars_val="${sidecars_val//$'\n'/ }"
-
-    local sidecars_exec=""
-    local idx=0
-    for sidecar in ${sidecars_val}; do
-        local var_name
-        var_name=$(sanitize_var_name "$sidecar")
-        local cmd_var="LAUNCHER_SIDECAR_${var_name}_CMD"
-        local cmd_val="${!cmd_var:-}"
-        if [[ -z "$cmd_val" ]]; then
-            cmd_val="$sidecar"
-        fi
-
-        # Warn if command doesn't exist on host
-        local host_cmd_val="$cmd_val"
-        host_cmd_val="${host_cmd_val//\$HOME/$HOME}"
-        host_cmd_val="${host_cmd_val//%h/$HOME}"
-        if [[ "$host_cmd_val" =~ ^(/|\.|\~) ]] || [[ -f "$host_cmd_val" ]]; then
-            if [[ "$host_cmd_val" =~ ^~ ]]; then
-                host_cmd_val="${host_cmd_val/#\~/$HOME}"
-            fi
-            if [[ ! -x "$host_cmd_val" ]]; then
-                echo "Warning: Sidecar '$sidecar' executable '$cmd_val' (resolved: '$host_cmd_val') does not exist or is not executable." >&2
-            fi
-        else
-            if ! command -v "$host_cmd_val" >/dev/null 2>&1; then
-                echo "Warning: Sidecar '$sidecar' executable '$cmd_val' is not found in PATH." >&2
-            fi
-        fi
-
-        local args_var="LAUNCHER_SIDECAR_${var_name}_ARGS"
-        local args_val="${!args_var:-}"
-
-        local env_remove_var="LAUNCHER_SIDECAR_${var_name}_ENV_REMOVE"
-        local env_remove_val="${!env_remove_var:-}"
-        local env_flags=""
-        for r in ${env_remove_val}; do
-            env_flags="$env_flags -u $r"
-        done
-
-        local env_override_var="LAUNCHER_SIDECAR_${var_name}_ENV_OVERRIDE"
-        local env_override_val="${!env_override_var:-}"
-        for o in ${env_override_val}; do
-            env_flags="$env_flags $o"
-        done
-
-        sidecars_exec="$sidecars_exec if ! command -v $cmd_val >/dev/null 2>&1 && [ ! -x \"$cmd_val\" ]; then echo \"Error: Cannot spawn sidecar $sidecar because its executable '$cmd_val' is missing or not executable.\" >&2 ; exit 1 ; fi ; env$env_flags $cmd_val $args_val & SIDECAR_PID_$idx=\$\$! ; "
-        idx=$((idx + 1))
-    done
-
-    local exec_start_cmd
-    if [[ -n "$sidecars_exec" ]]; then
-        local kill_pids="\$\$MAIN_PID"
-        for ((i = 0; i < idx; i++)); do
-            kill_pids="$kill_pids \$\$SIDECAR_PID_$i"
-        done
-        exec_start_cmd="/bin/bash -c 'trap \"kill $kill_pids 2>/dev/null || true\" EXIT ; $service_cmd $service_args & MAIN_PID=\$\$! ; $sidecars_exec wait -n'"
-    else
-        exec_start_cmd="$service_cmd $service_args"
-    fi
-
-    # Build sandbox config
-    local sandbox_props=""
-    while IFS= read -r prop; do
-        if [[ -n "$prop" ]]; then
-            sandbox_props="$sandbox_props"$'\n'"$prop"
-        fi
-    done < <(_LAUNCHER_STATIC_SERVICE="true" build_sandbox_config systemd "$target_cwd")
-
-    cat >"$SERVICE_FILE" <<EOF
-[Unit]
-Description=Sandbox Service - ${app_name}
-After=network-online.target
-Wants=network-online.target
-StartLimitIntervalSec=40
-StartLimitBurst=4
-
-[Service]
-Type=simple
-EnvironmentFile=-%h/.config/systemd/user/${SERVICE_NAME}.env
-${sandbox_props}
-ExecStart=${exec_start_cmd}
-Restart=always
-RestartSec=60
-RestartMaxDelaySec=300
-RestartSteps=5
-KillMode=mixed
-KillSignal=SIGTERM
-TimeoutStopSec=30
-
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=${SERVICE_NAME}
-
-[Install]
-WantedBy=default.target
-EOF
-
-    if is_systemd_running; then
-        systemctl --user daemon-reload
-    fi
-}
-
-# Command: Edit environment configuration file
-cmd_edit() {
-    mkdir -p "$(dirname "$env_file")"
-    touch "$env_file"
-    ${EDITOR:-nano} "$env_file"
-
-    if [[ -f "$env_file" ]]; then
-        set +u
-        set -a
-        # shellcheck disable=SC1090
-        source "$env_file"
-        set +a
-        set -u
-    fi
-
-    if is_systemd_running; then
-        write_service_file
-        if [[ "${LAUNCHER_SERVICE_ENABLED:-false}" == "true" || "${LAUNCHER_SERVICE_ENABLED:-false}" == "1" ]]; then
-            echo "Ensuring service is enabled..."
-            systemctl --user enable "${SERVICE_NAME}.service" || true
-            echo "Restarting service to apply updated environment..."
-            systemctl --user restart "${SERVICE_NAME}.service" || true
-        else
-            if systemctl --user is-active "${SERVICE_NAME}.service" &>/dev/null; then
-                echo "Restarting service to apply updated environment..."
-                systemctl --user restart "${SERVICE_NAME}.service" || true
-            else
-                echo "Service is not active. Service restart skipped."
-            fi
-        fi
-    else
-        echo "Systemd is not running. Service restart skipped."
-    fi
-}
-
-# Command: Uninstall symlink, desktop file & systemd service
-cmd_uninstall() {
-    local bin_dir="$HOME/.local/bin"
-    local symlink_target="$bin_dir/$app_name"
-    local app_dir="$HOME/.local/share/applications"
-    local desktop_file="$app_dir/$app_name.desktop"
-
-    echo "Uninstalling Sandbox Launcher for '$app_name'..."
-
-    if is_systemd_running; then
-        echo "Stopping and disabling service..."
-        systemctl --user stop "${SERVICE_NAME}.service" || true
-        systemctl --user disable "${SERVICE_NAME}.service" || true
-    fi
-
-    if [[ -f "$SERVICE_FILE" ]]; then
-        rm -f "$SERVICE_FILE"
-        if is_systemd_running; then
-            systemctl --user daemon-reload
-        fi
-        echo "Removed service file: $SERVICE_FILE"
-    fi
-
-    if [[ -L "$symlink_target" || -e "$symlink_target" ]]; then
-        rm -f "$symlink_target"
-        echo "Removed symlink: $symlink_target"
-    else
-        echo "No symlink found at $symlink_target."
-    fi
-
-    if [[ -f "$desktop_file" ]]; then
-        rm -f "$desktop_file"
-        echo "Removed desktop entry: $desktop_file"
-    fi
-
-    # Execute LAUNCHER_UNINSTALL_CMDS inside sandbox if defined
-    if [[ -n "${LAUNCHER_UNINSTALL_CMDS[*]:-}" ]]; then
-        echo "Running LAUNCHER_UNINSTALL_CMDS inside sandbox..."
-        for uninstall_cmd in "${LAUNCHER_UNINSTALL_CMDS[@]}"; do
-            if [[ -n "$uninstall_cmd" ]]; then
-                echo "--> Sandbox uninstall command: $uninstall_cmd"
-                if ! run_sandbox /bin/bash -c "$uninstall_cmd"; then
-                    echo "Warning: LAUNCHER_UNINSTALL_CMDS command failed: $uninstall_cmd" >&2
-                fi
-            fi
-        done
-    fi
-
-    echo "Uninstallation complete!"
-    echo "Persistent sandbox directories and environment file were NOT deleted: '$persistent_home'"
-}
-
-# Command: Destroy sandbox data
-cmd_destroy() {
-    echo "Destroying sandbox data for '$app_name'..."
-
-    if [[ -d "$persistent_home" ]]; then
-        rm -rf "$persistent_home"
-        echo "Deleted sandbox home: $persistent_home"
-    fi
-
-    echo "Sandbox destruction for '$app_name' complete (workspace '$work_dir', and env file: $env_file was preserved)."
-}
-
-# Command: Print service file and environment configuration
-cmd_cat() {
-    echo "=== Service File: ${SERVICE_FILE} ==="
-    if [[ -f "${SERVICE_FILE}" ]]; then
-        cat "${SERVICE_FILE}"
-    else
-        echo "(Service file does not exist. Run 'install' to create it.)"
-    fi
-    echo ""
-    echo "=== Environment File: ${env_file} ==="
-    if [[ -f "${env_file}" ]]; then
-        cat "${env_file}"
-    else
-        echo "(Environment file does not exist. Run 'install' to create it.)"
-    fi
-}
-
-# Command: Self-test — audit service unit file, systemd service status, and transient execution for both engines
-cmd_selftest() {
-    echo "=== SELF-TEST SANITY CHECKS: ${app_name} ==="
-    echo ""
-    echo "--- Config & Service File Audits ---"
-    if [[ -f "${env_file}" ]]; then
-        echo "OK: Environment file exists at ${env_file}"
-        if grep -E "%[hHtSEuUbB]" "${env_file}" >/dev/null 2>&1; then
-            echo "WARNING: Raw specifiers detected in environment file ${env_file}:"
-            grep -E "%[hHtSEuUbB]" "${env_file}" || true
-        else
-            echo "OK: Environment file has no unresolved specifiers."
-        fi
-    else
-        echo "WARNING: Environment file missing at ${env_file}"
-    fi
-
-    if [[ -f "${SERVICE_FILE}" ]]; then
-        echo "OK: Systemd service unit file exists at ${SERVICE_FILE}"
-        if grep -E "%[hHtSEuUbB]" "${SERVICE_FILE}" | grep -v 'EnvironmentFile=' >/dev/null 2>&1; then
-            echo "WARNING: Raw specifiers detected in service unit file ${SERVICE_FILE}:"
-            grep -E "%[hHtSEuUbB]" "${SERVICE_FILE}" | grep -v 'EnvironmentFile=' || true
-        else
-            echo "OK: Service file has no unresolved specifiers."
-        fi
-    else
-        echo "INFO: Service file not found at ${SERVICE_FILE} (run 'install' to generate)."
-    fi
-
-    if [[ "${DISABLE_KEEPASSXC_BROWSER_SOCKET:-$DEFAULT_DISABLE_KEEPASSXC_BROWSER_SOCKET}" != "true" && "${DISABLE_KEEPASSXC_BROWSER_SOCKET:-$DEFAULT_DISABLE_KEEPASSXC_BROWSER_SOCKET}" != "1" ]]; then
-        local kpxc_check_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-        local kpxc_t="$kpxc_check_dir/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer"
-        local kpxc_s="$kpxc_check_dir/org.keepassxc.KeePassXC.BrowserServer"
-        if [[ -S "$kpxc_t" || -e "$kpxc_t" ]]; then
-            echo "OK: KeePassXC BrowserServer target socket found at $kpxc_t"
-        elif [[ -S "$kpxc_s" || -e "$kpxc_s" || -L "$kpxc_s" ]]; then
-            echo "OK: KeePassXC BrowserServer socket found at $kpxc_s"
-        else
-            echo "INFO: KeePassXC BrowserServer socket not found at $kpxc_t or $kpxc_s (KeePassXC not running or browser integration disabled)."
-        fi
-    fi
-
-    echo ""
-    echo "--- Systemd Service Unit Status ---"
-    if is_systemd_running; then
-        systemctl --user status "${SERVICE_NAME}.service" --no-pager || true
-    else
-        echo "INFO: Systemd user manager is not running/reachable."
-    fi
-
-    # shellcheck disable=SC2016
-    local run_diag_script='
-echo "  PWD:  $(pwd)"
-echo "  HOME: $HOME"
-echo "  UID:  $(id -u)"
-if [ -d "$HOME/.local/sandbox/'"$app_name"'" ]; then
-    echo "  LEAK WARNING: $HOME/.local/sandbox/'"$app_name"' exists inside the sandbox!"
-else
-    echo "  OK: .local/sandbox/'"$app_name"' is NOT accessible/visible inside sandbox."
-fi
-echo "  PATH check:"
-echo "$PATH" | tr ":" "\n" | while read -r entry; do
-    if [ -d "$entry" ]; then
-        echo "    OK   $entry"
-    else
-        echo "    MISS $entry"
-    fi
-done
-echo "  Key Environment:"
-echo "    SANDBOX_NAME=${SANDBOX_NAME:-unset}"
-echo "    SANDBOX_ENGINE=${SANDBOX_ENGINE:-unset}"
-echo "    SHELL=${SHELL:-unset}"
-echo "    XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}"
-echo "    SSH_AUTH_SOCK=${SSH_AUTH_SOCK:-unset}"
-echo "    DISPLAY=${DISPLAY:-unset}"
-echo "    WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset}"
-echo "    KEEPASSXC_BROWSER_SOCKET_PATH=${KEEPASSXC_BROWSER_SOCKET_PATH:-unset}"
-echo "    DISABLE_USER_PODMAN=${DISABLE_USER_PODMAN:-unset}"
-echo "  Specifier Check:"
-env | grep -E "%[hHtSEuUbB]" || echo "    OK: no unresolved specifiers in environment"
-'
-
-    echo ""
-    echo "=== TRANSIENT EXECUTION DIAGNOSTICS ==="
-    local orig_engine="${LAUNCHER_ENGINE:-auto}"
-
-    if command -v bwrap >/dev/null 2>&1; then
-        echo ""
-        echo "--- Testing Bubblewrap (bwrap) Engine ---"
-        LAUNCHER_ENGINE="bwrap" run_sandbox /bin/bash -c "$run_diag_script" || echo "ERROR: bwrap selftest failed"
-    else
-        echo "INFO: Bubblewrap (bwrap) binary not found on host."
-    fi
-
-    if is_systemd_running; then
-        echo ""
-        echo "--- Testing Systemd Transient Engine ---"
-        LAUNCHER_ENGINE="systemd" run_sandbox /bin/bash -c "$run_diag_script" || echo "ERROR: systemd selftest failed"
-    else
-        echo "INFO: Systemd user manager not reachable, skipping systemd engine transient selftest."
-    fi
-
-    export LAUNCHER_ENGINE="$orig_engine"
-    echo ""
-    echo "=== SELFTEST COMPLETE ==="
-}
-
-cmd_start() {
-    if ! is_systemd_running; then
-        echo "Error: Systemd is not running." >&2
-        exit 1
-    fi
-    write_service_file
-    systemctl --user start "${SERVICE_NAME}.service"
-}
-
-cmd_stop() {
-    if ! is_systemd_running; then
-        echo "Error: Systemd is not running." >&2
-        exit 1
-    fi
-    systemctl --user stop "${SERVICE_NAME}.service"
-}
-
-cmd_restart() {
-    if ! is_systemd_running; then
-        echo "Error: Systemd is not running." >&2
-        exit 1
-    fi
-    write_service_file
-    systemctl --user restart "${SERVICE_NAME}.service"
-}
-
-cmd_status() {
-    if ! is_systemd_running; then
-        echo "Error: Systemd is not running." >&2
-        exit 1
-    fi
-    systemctl --user status "${SERVICE_NAME}.service"
-}
-
-cmd_enable() {
-    if ! is_systemd_running; then
-        echo "Error: Systemd is not running." >&2
-        exit 1
-    fi
-    write_service_file
-    systemctl --user enable "${SERVICE_NAME}.service"
-}
-
-cmd_disable() {
-    if ! is_systemd_running; then
-        echo "Error: Systemd is not running." >&2
-        exit 1
-    fi
-    systemctl --user disable "${SERVICE_NAME}.service"
-}
-
-cmd_logs() {
-    if ! is_systemd_running; then
-        echo "Error: Systemd is not running." >&2
-        exit 1
-    fi
-    journalctl --user -u "${SERVICE_NAME}.service" "$@"
-}
-
-# Command: Copy sandbox-ctl script itself to ~/.local/bin/sandbox-ctl
-cmd_scriptcopy() {
-    local bin_dir="$HOME/.local/bin"
-    local script_target="$bin_dir/$LAUNCHER_NAME"
-    local current_script
-    current_script="$(realpath "$0")"
-
-    mkdir -p "$bin_dir"
-
-    if [[ "$current_script" != "$(realpath "$script_target" 2>/dev/null)" ]]; then
-        echo "Copying launcher script $current_script -> $script_target..."
-        cp "$current_script" "$script_target"
-        chmod +x "$script_target"
-        echo "Successfully installed $LAUNCHER_NAME to $script_target"
-    else
-        echo "Launcher script is already located at $script_target (up to date)."
-    fi
-}
-
-# Command: System configuration management (e.g. Polkit rules)
-handle_system_sandbox_sudo_rules() {
-    local action="$1"
-    local rule_file="/etc/polkit-1/rules.d/40-sandbox-sudo.rules"
-
-    local rule_content
-    rule_content='/* -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*- */
-// In-memory sliding window authorization cache for sandbox privilege escalation
-// Maps "user@seat" -> expiration timestamp in milliseconds (resident in polkitd RAM)
-var sandbox_sudo_cache = {};
-
-polkit.addRule(function(action, subject) {
-    if (action.id !== "org.freedesktop.systemd1.manage-units") {
-        return null;
-    }
-
-    // 1. Scoped to sandbox transient units
-    var unit = action.lookup("unit");
-    if (!unit || unit.indexOf("sandbox-sudo") !== 0) {
-        return null;
-    }
-
-    // 2. Security check: User must be a member of the administrative wheel group
-    if (!subject.isInGroup("wheel")) {
-        return null;
-    }
-
-    var now = Date.now();
-    var sessionKey = subject.user + "@" + (subject.seat || subject.session || "desktop");
-    var expires = sandbox_sudo_cache[sessionKey] || 0;
-
-    // 3. Sliding window: if accessed within 5 minutes, grant & reset timer
-    if (now < expires) {
-        sandbox_sudo_cache[sessionKey] = now + 300000;
-        return polkit.Result.YES;
-    }
-
-    // 4. First run or expired: arm timer for 5 minutes and challenge for password
-    sandbox_sudo_cache[sessionKey] = now + 300000;
-    return polkit.Result.AUTH_ADMIN_KEEP;
-});'
-
-    case "$action" in
-    cat)
-        echo "$rule_content"
-        ;;
-    status)
-        if [[ -f "$rule_file" ]]; then
-            echo "Status: INSTALLED ($rule_file)"
-            ls -la "$rule_file"
-        elif sudo test -f "$rule_file" 2>/dev/null; then
-            echo "Status: INSTALLED ($rule_file)"
-            sudo ls -la "$rule_file"
-        else
-            echo "Status: NOT INSTALLED ($rule_file does not exist)"
-        fi
-        ;;
-    install)
-        echo "Installing Polkit rule to $rule_file..."
-        local sudo_cmd=()
-        if [[ "$(id -u)" -ne 0 ]]; then
-            if command -v sudo >/dev/null 2>&1; then
-                sudo_cmd=(sudo)
-            elif command -v pkexec >/dev/null 2>&1; then
-                sudo_cmd=(pkexec)
-            else
-                echo "Error: Root privileges required to write to $rule_file" >&2
-                return 1
-            fi
-        fi
-
-        "${sudo_cmd[@]}" mkdir -p "/etc/polkit-1/rules.d"
-        printf '%s\n' "$rule_content" | "${sudo_cmd[@]}" tee "$rule_file" >/dev/null
-        "${sudo_cmd[@]}" chmod 644 "$rule_file"
-        echo "Successfully installed $rule_file"
-        echo "Polkit automatically detects rule file changes via inotify."
-        ;;
-    uninstall)
-        if [[ ! -f "$rule_file" ]]; then
-            echo "$rule_file is not installed (nothing to do)."
-            return 0
-        fi
-        echo "Removing Polkit rule $rule_file..."
-        local sudo_cmd=()
-        if [[ "$(id -u)" -ne 0 ]]; then
-            if command -v sudo >/dev/null 2>&1; then
-                sudo_cmd=(sudo)
-            elif command -v pkexec >/dev/null 2>&1; then
-                sudo_cmd=(pkexec)
-            else
-                echo "Error: Root privileges required to remove $rule_file" >&2
-                return 1
-            fi
-        fi
-        "${sudo_cmd[@]}" rm -f "$rule_file"
-        echo "Successfully uninstalled $rule_file"
-        ;;
-    *)
-        echo "Error: Unknown action '$action'." >&2
-        echo "Usage: $LAUNCHER_NAME system sandbox-sudo.rules <install|uninstall|status|cat>" >&2
-        return 1
-        ;;
-    esac
-}
-
-cmd_system() {
-    local target="${1:-}"
-    local action="${2:-}"
-
-    if [[ -z "$target" || -z "$action" ]]; then
-        echo "Usage: $LAUNCHER_NAME system <target> <install|uninstall|status|cat>" >&2
-        echo "Supported targets: sandbox-sudo.rules" >&2
-        return 1
-    fi
-
-    case "$target" in
-    sandbox-sudo.rules | sandbox-sudo | 40-sandbox-sudo.rules)
-        handle_system_sandbox_sudo_rules "$action"
-        ;;
-    *)
-        echo "Error: Unknown system configuration target '$target'." >&2
-        echo "Supported targets: sandbox-sudo.rules" >&2
-        return 1
-        ;;
-    esac
-}
-
-# Command: Execute command as root via host Polkit desktop escalation
-cmd_sudo() {
-    local caller="${1:-sudo}"
-    shift
-
-    # Fail closed if privilege escalation is not enabled in this sandbox session
-    if [[ "${SANDBOX_SUDO_ENABLED:-false}" != "true" ]]; then
-        echo "$caller: Privilege escalation is disabled in this sandbox session." >&2
-        echo "      To enable, restart with: sandbox-ctl hotshell --sudo \${SANDBOX:-<app_name>}" >&2
-        exit 1
-    fi
-
-    # Detect TTY for PTY vs Pipe mode
-    local io_mode="--pipe"
-    if [[ -t 0 && -t 1 ]]; then
-        io_mode="--pty"
-    fi
-
-    local target_user=""
-    local ask_password=true
-    local pass_args=()
-
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-        -u | --user)
-            if [[ $# -lt 2 ]]; then
-                echo "$caller: option requires an argument -- 'u'" >&2
-                exit 1
-            fi
-            target_user="$2"
-            shift 2
-            ;;
-        -n | --non-interactive)
-            ask_password=false
-            shift
-            ;;
-        -i | -s | --shell)
-            shift
-            if [[ $# -eq 0 ]]; then
-                set -- "${SHELL:-/bin/bash}" -l
-            fi
-            ;;
-        -v | --validate)
-            shift
-            set -- true
-            ;;
-        -k | --reset-timestamp)
-            shift
-            exit 0
-            ;;
-        --)
-            shift
-            pass_args+=("$@")
-            break
-            ;;
-        *)
-            pass_args+=("$@")
-            break
-            ;;
-        esac
-    done
-
-    if [[ ${#pass_args[@]} -eq 0 ]]; then
-        pass_args=("${SHELL:-/bin/bash}" -l)
-    fi
-
-    local timestamp
-    timestamp=$(date +%s%N)
-    local unit_name="sandbox-sudo-${timestamp}.service"
-    local slice_name="sandbox-sudo.slice"
-
-    export SYSTEMD_BUS_TIMEOUT="${SYSTEMD_BUS_TIMEOUT:-infinity}"
-
-    local run_opts=(
-        --unit="$unit_name"
-        --slice="$slice_name"
-        --quiet
-        --same-dir
-        --wait
-        "$io_mode"
+    env_path = systemd_user_dir() / f"{app_name}.env"
+    if env_path.is_file():
+        return parse_legacy_env(env_path, app_name)
+    return SandboxConfig(
+        name=app_name,
+        mounts=MountsConfig(extra=["~/agent-shared:agent-shared", "/data/download:download"]),
+        config_path=yml_path,
     )
 
-    if [[ "$ask_password" == "false" ]]; then
-        run_opts+=(--no-ask-password)
-    fi
 
-    if [[ -n "$target_user" ]]; then
-        run_opts+=(--uid="$target_user")
-    fi
+def resolve_binary_owner(binary_name: str) -> tuple[SandboxConfig, WrapperConfig | None]:
+    """Find which installed *.yml owns a ~/.local/bin/<binary_name> wrapper."""
+    unit_dir = systemd_user_dir()
+    if unit_dir.is_dir():
+        for yml_file in sorted(unit_dir.glob("*.yml")):
+            try:
+                cfg = parse_yaml_config(
+                    _yaml_load(yml_file.read_text(encoding="utf-8")), yml_file.stem, yml_file
+                )
+            except Exception:
+                continue
+            for entry in cfg.wrapper:
+                if entry.name == binary_name:
+                    return cfg, entry
+    return load_config(binary_name), None
 
-    # Forward GUI and terminal environment variables to root process
-    if [[ -n "${DISPLAY:-}" ]]; then
-        run_opts+=(--setenv="DISPLAY=$DISPLAY")
-    fi
-    if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-        run_opts+=(--setenv="WAYLAND_DISPLAY=$WAYLAND_DISPLAY")
-    fi
-    if [[ -n "${XAUTHORITY:-}" ]]; then
-        run_opts+=(--setenv="XAUTHORITY=$XAUTHORITY")
-    fi
-    if [[ -n "${TERM:-}" ]]; then
-        run_opts+=(--setenv="TERM=$TERM")
-    fi
 
-    exec systemd-run "${run_opts[@]}" -- "${pass_args[@]}"
-}
-warn_home_base_if_needed() {
-    local real_cwd
-    real_cwd="$(realpath "$PWD" 2>/dev/null || echo "$PWD")"
-    local real_host_home
-    real_host_home="$(realpath "$HOME" 2>/dev/null || echo "$HOME")"
+def match_wrapper_entry(cfg: SandboxConfig, binary_arg: str) -> WrapperConfig | None:
+    """Match a target binary name/path against cfg.wrapper."""
+    base = os.path.basename(binary_arg)
+    for entry in cfg.wrapper:
+        if entry.name == binary_arg or entry.name == base:
+            return entry
+    return None
 
-    if [[ "$real_cwd" == "$real_host_home" ]]; then
-        if [[ -t 2 ]]; then
-            printf '\033[1;33m[NOTICE] Sandbox shell spawned in home directory (%s)\033[0m\n' "$HOME" >&2
-            printf '\033[1;37mNote: Some applications may behave differently if called from home base.\033[0m\n' >&2
-        else
-            printf '[NOTICE] Sandbox shell spawned in home directory (%s)\n' "$HOME" >&2
-            printf 'Note: Some applications may behave differently if called from home base.\n' >&2
-        fi
-    fi
-}
 
-# --- Parsing Command and Routing ---
+def resolve_target_binary(binary_arg: str, profile: EffectiveProfile) -> str | None:
+    """Resolve binary on host PATH (excluding ~/.local/bin) or inside sandbox ~/.local/bin."""
+    found = find_real_binary(binary_arg)
+    if found:
+        return found
+    if "/" not in binary_arg:
+        sb_bin = Path(profile.persistent_home) / ".local" / "bin" / binary_arg
+        if sb_bin.is_file() and os.access(sb_bin, os.X_OK):
+            return f"{host_home()}/.local/bin/{binary_arg}"
+    return None
 
-main() {
-    if [[ "$central_mode" == "true" ]]; then
-        # Central Mode: sandbox-ctl <cmd> <app_name> [args...]
-        if [[ $# -lt 1 ]]; then
-            show_help
-            exit 1
-        fi
 
-        local cmd="$1"
-        shift
+class KeystoreLockedError(RuntimeError):
+    """Raised when KeePassXC is running but its database is locked."""
 
-        if [[ "$cmd" == "help" ]]; then
-            show_help
-            exit 0
-        fi
 
-        if [[ "$cmd" == "scriptcopy" || "$cmd" == "install-script" || "$cmd" == "copy-script" ]]; then
-            cmd_scriptcopy
-            exit 0
-        fi
+class SecretResolver:
+    """In-memory KeePassXC / env / cmd secret resolver (adopts kpxc-secret natively)."""
 
-        if [[ "$cmd" == "system" ]]; then
-            cmd_system "$@"
-            exit $?
-        fi
+    def __init__(self, kpxc_socket: str | None = None, kpxc_config: str | None = None) -> None:
+        self._socket = kpxc_socket
+        self._config = kpxc_config
 
-        if [[ "$cmd" == "sudo" || "$cmd" == "pkexec" ]]; then
-            cmd_sudo "$cmd" "$@"
-            exit $?
-        fi
+    def find_socket(self) -> str:
+        """Locate the KeePassXC BrowserServer UNIX socket."""
+        if self._socket and _is_socket(self._socket):
+            return self._socket
+        env_sock = os.environ.get("KEEPASSXC_BROWSER_SOCKET_PATH", "")
+        if env_sock and _is_socket(env_sock):
+            return env_sock
+        uid = host_uid()
+        user = os.environ.get("USER") or str(uid)
+        candidates = [
+            f"/run/user/{uid}/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer",
+            f"/run/user/{uid}/org.keepassxc.KeePassXC.BrowserServer",
+            f"/tmp/keepassxc-{user}.socket",
+        ]
+        for sock in candidates:
+            if _is_socket(sock):
+                return sock
+        for match in glob.glob(f"/run/user/{uid}/**/*BrowserServer*", recursive=True):
+            if _is_socket(match):
+                return match
+        raise RuntimeError(
+            "KeePassXC BrowserServer socket not found. Is KeePassXC running with Browser Integration enabled?"
+        )
 
-        local all_access_enabled=false
-        local gui_enabled=false
-        local sudo_enabled=false
-        if [[ "$cmd" == "hotshell" ]]; then
-            local filtered_args=()
-            for arg in "$@"; do
-                case "$arg" in
-                --all-access)
-                    all_access_enabled=true
-                    ;;
-                --gui)
-                    gui_enabled=true
-                    ;;
-                --sudo | --admin)
-                    sudo_enabled=true
-                    ;;
-                *)
-                    filtered_args+=("$arg")
-                    ;;
-                esac
-            done
-            if [[ ${#filtered_args[@]} -gt 0 ]]; then
-                set -- "${filtered_args[@]}"
-            else
-                set --
-            fi
-        fi
+    @staticmethod
+    def dedicated_config_path() -> Path:
+        """Return the dedicated sandbox-ctl git-credential-keepassxc config path."""
+        return xdg_config_home() / "sandbox-ctl" / "git-credential-keepassxc"
 
-        if [[ $# -lt 1 ]]; then
-            echo "Error: Application name (app_name) is required for command '$cmd'." >&2
-            show_help >&2
-            exit 1
-        fi
+    def find_config(self) -> Path:
+        """Locate git-credential-keepassxc config file (preferring sandbox-ctl's dedicated config)."""
+        if self._config:
+            return Path(self._config)
+        env_cfg = os.environ.get("KPXC_CONFIG", "")
+        if env_cfg and Path(env_cfg).is_file():
+            return Path(env_cfg)
+        dedicated = self.dedicated_config_path()
+        if dedicated.is_file():
+            return dedicated
+        home = Path(host_home())
+        legacy_candidates = [
+            xdg_config_home() / "git-credential-keepassxc",
+            Path(os.environ.get("REAL_HOME") or str(home / "real_home"))
+            / ".config"
+            / "git-credential-keepassxc",
+            home / ".config" / "git-credential-keepassxc",
+        ]
+        for cfg in legacy_candidates:
+            if cfg.is_file() and '"databases"' in cfg.read_text(encoding="utf-8", errors="ignore"):
+                return cfg
+        return dedicated
 
-        app_name="$1"
-        shift
+    def ensure_caller_whitelisted(self, cfg_file: Path) -> None:
+        """Restrict callers strictly to sandbox-ctl's Python interpreter."""
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
+        except Exception:
+            data = {}
+        uid, gid = os.getuid(), os.getgid()
+        allowed_paths: list[str] = []
+        for candidate in (os.path.realpath(sys.executable), sys.executable):
+            if candidate and os.path.exists(candidate) and candidate not in allowed_paths:
+                allowed_paths.append(candidate)
 
-        # Re-evaluate paths for app_name
-        init_app_vars "$app_name"
+        desired_callers = [
+            {"path": p, "uid": uid, "gid": gid, "canonicalize": False} for p in allowed_paths
+        ]
+        if data.get("callers") != desired_callers:
+            data["callers"] = desired_callers
+            cfg_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.chmod(cfg_file, 0o600)
 
-        case "$cmd" in
-        install)
-            cmd_install "$@"
-            ;;
-        uninstall)
-            cmd_uninstall
-            ;;
-        destroy)
-            cmd_destroy
-            ;;
-        edit)
-            cmd_edit
-            ;;
-        cat)
-            cmd_cat
-            ;;
-        selftest)
-            cmd_selftest
-            ;;
-        start)
-            cmd_start
-            ;;
-        stop)
-            cmd_stop
-            ;;
-        restart)
-            cmd_restart
-            ;;
-        status)
-            cmd_status
-            ;;
-        enable)
-            cmd_enable
-            ;;
-        disable)
-            cmd_disable
-            ;;
-        logs)
-            cmd_logs "$@"
-            ;;
-        exec)
-            local real_bin
-            real_bin=$(find_real_binary "$app_name")
-            local target_bin=""
-            if [[ -n "$real_bin" ]]; then
-                target_bin="$real_bin"
-            else
-                target_bin="$app_name"
-            fi
-            if [[ $# -eq 0 && -n "${LAUNCHER_DEFAULT_ARGS:-}" ]]; then
-                eval "set -- ${LAUNCHER_DEFAULT_ARGS}"
-            fi
-            run_sandbox "$target_bin" "$@"
-            ;;
-        run)
-            if [[ $# -lt 1 ]]; then
-                echo "Error: run requires a command to run." >&2
-                exit 1
-            fi
-            run_sandbox "$@"
-            ;;
-        shell)
-            warn_home_base_if_needed
-            if [[ $# -eq 0 ]]; then
-                run_sandbox "${SHELL:-/bin/bash}" -l
-            else
-                run_sandbox "${SHELL:-/bin/bash}" "$@"
-            fi
-            ;;
-        hotshell)
-            export DISABLE_SSH_AUTH="false"
-            export DISABLE_DBUS="false"
-            export DISABLE_SYSTEMD="false"
-            export DISABLE_KEEPASSXC_BROWSER_SOCKET="false"
-            _LAUNCHER_ALLOW_KVM="true"
-            export DISABLE_USER_PODMAN="false"
-            export _LAUNCHER_ALLOW_KVM
-            if [[ "$gui_enabled" == "true" ]]; then
-                export DISABLE_WAYLAND="false"
-                export DISABLE_X11="false"
-                export DISABLE_AUDIO="false"
-                export DISABLE_HARDWARE="false"
-                export DISABLE_IPC_SHARE="false"
-                export DISABLE_XDG_RUNTIME="false"
-                if [[ -n "${DISPLAY:-}" ]] && command -v xhost >/dev/null 2>&1; then
-                    xhost +si:localuser:root >/dev/null 2>&1 || true
-                fi
-            fi
+    @staticmethod
+    def normalize_uri(uri: str) -> str:
+        """Accept full kpxc://, env://, cmd:// URIs or shorthand 'host/KPH: Field'."""
+        raw = uri.strip()
+        if raw.startswith(("kpxc://", "env://", "cmd://")):
+            return raw
+        if "/KPH:" in raw:
+            target, field_name = raw.split("/KPH:", 1)
+            return f"kpxc://{target.strip()}:{field_name.strip()}"
+        return f"kpxc://{raw}"
 
-            if [[ "$sudo_enabled" == "true" ]]; then
-                export _LAUNCHER_ENABLE_SUDO="true"
-                export SANDBOX_SUDO_ENABLED="true"
-                LAUNCHER_EXPORTS+=("SANDBOX_SUDO_ENABLED=true")
-            fi
+    def resolve(self, uri: str) -> str:
+        """Resolve a secret URI in memory without writing anything to disk."""
+        norm = self.normalize_uri(uri)
+        if norm.startswith("env://"):
+            var_name = norm[len("env://") :]
+            if var_name not in os.environ:
+                raise RuntimeError(f"Secret env var '{var_name}' is not set.")
+            return os.environ[var_name]
+        if norm.startswith("cmd://"):
+            cmd_str = norm[len("cmd://") :]
+            res = subprocess.run(
+                ["/usr/bin/bash", "-c", cmd_str], capture_output=True, text=True, check=True
+            )
+            return res.stdout.rstrip("\r\n")
+        if norm.startswith("kpxc://"):
+            return self._resolve_kpxc(norm[len("kpxc://") :])
+        raise RuntimeError(f"Unsupported secret URI: '{uri}'")
 
-            # Indicator construction
-            local app_label="${app_name:-SANDBOX}"
-            local base_indicator="${app_label} 🟣"
-            if [[ "$all_access_enabled" == "true" ]]; then
-                base_indicator="${app_label} 🚨"
-            fi
-            if [[ "$gui_enabled" == "true" ]]; then
-                base_indicator="${base_indicator}🎨"
-            fi
-            if [[ "$sudo_enabled" == "true" ]]; then
-                base_indicator="${base_indicator}⚡"
-            fi
+    @staticmethod
+    def _is_locked_error(msg: str) -> bool:
+        low = msg.lower()
+        return any(
+            pat in low
+            for pat in (
+                "database not opened",
+                "database is locked",
+                "not unlocked",
+                "locked",
+                "failed to get database hash",
+            )
+        )
 
-            _LAUNCHER_SANDBOX_NAME="$base_indicator"
-            export _LAUNCHER_SANDBOX_NAME
-            export SANDBOX_NAME="$base_indicator"
+    def _run_kpxc(
+        self,
+        base_args: list[str],
+        sub_args: list[str],
+        cred_input: str,
+        target: str,
+    ) -> subprocess.CompletedProcess[str]:
+        res = subprocess.run(
+            [*base_args, *sub_args],
+            input=cred_input,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return res
+        err_msg = res.stderr.strip() or res.stdout.strip()
+        if self._is_locked_error(err_msg):
+            can_prompt = sys.stdin.isatty() or bool(
+                os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+            )
+            if can_prompt and os.environ.get("SANDBOX_SECRET_NO_UNLOCK") != "1":
+                print(
+                    f"Warning: KeePassXC database is locked while resolving '{target}'. Requesting unlock (waiting up to 30s)...",
+                    file=sys.stderr,
+                )
+                retry = subprocess.run(
+                    [*base_args, "--unlock", "30,1000", *sub_args],
+                    input=cred_input,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if retry.returncode == 0:
+                    return retry
+                err_msg = retry.stderr.strip() or retry.stdout.strip()
+            raise KeystoreLockedError(
+                f"KeePassXC database is locked while resolving '{target}'. Unlock KeePassXC and retry. ({err_msg})"
+            )
+        return res
 
-            if [[ "$all_access_enabled" == "true" ]]; then
-                _LAUNCHER_ALL_ACCESS="true"
-                export _LAUNCHER_ALL_ACCESS
-                export REAL_HOME="$HOME/real_home"
-                LAUNCHER_EXPORTS+=("REAL_HOME=$HOME/real_home")
-                local user_name
-                user_name="${USER:-$(id -un 2>/dev/null || echo user)}"
-                local host_run_dir
-                host_run_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-                if [[ -t 2 ]]; then
-                    printf '\033[1;33m[WARNING] ALL-ACCESS HOTSHELL ACTIVATED\033[0m\n' >&2
-                    printf '\033[1;37mHost home (%s) is mounted read/write at: \033[1;32m~/real_home\033[0m\n' "$HOME" >&2
-                    printf '\033[1;37mConvenience symlink: \033[1;32m~/real_%s\033[0m\n' "$user_name" >&2
-                    printf '\033[1;37mHost user runtime (%s) is mounted read/write in sandbox\033[0m\n' "$host_run_dir" >&2
-                    printf '\033[1;31mSandbox containment circumvented: edits mutate host files and runtime sockets!\033[0m\n' >&2
-                else
-                    printf '[WARNING] ALL-ACCESS HOTSHELL ACTIVATED\n' >&2
-                    printf 'Host home (%s) is mounted read/write at: ~/real_home\n' "$HOME" >&2
-                    printf 'Convenience symlink: ~/real_%s\n' "$user_name" >&2
-                    printf 'Host user runtime (%s) is mounted read/write in sandbox\n' "$host_run_dir" >&2
-                    printf 'Sandbox containment circumvented: edits mutate host files and runtime sockets!\n' >&2
-                fi
-            fi
+    def _resolve_kpxc(self, spec: str) -> str:
+        field_name = "password"
+        match = re.match(r"^(.*):([^/:]+)$", spec)
+        if match:
+            spec, field_name = match.group(1), match.group(2)
 
-            if [[ "$sudo_enabled" == "true" ]]; then
-                if [[ -t 2 ]]; then
-                    printf '\033[1;33m[HOTSHELL PRIVILEGE ESCALATION ACTIVATED]\033[0m\n' >&2
-                    printf '\033[1;37mPolkit/systemd GUI escalation active: \033[1;32m'\''sudo'\''\033[1;37m and \033[1;32m'\''pkexec'\''\033[1;37m will prompt via GNOME desktop dialog.\033[0m\n' >&2
-                else
-                    printf '[HOTSHELL PRIVILEGE ESCALATION ACTIVATED]\n' >&2
-                    printf 'Polkit/systemd GUI escalation active: '\''sudo'\'' and '\''pkexec'\'' will prompt via GNOME desktop dialog.\n' >&2
-                fi
-            fi
-            local discovered_sock
-            discovered_sock=$(find_ssh_agent_socket || true)
-            if [[ -n "$discovered_sock" ]]; then
-                export SSH_AUTH_SOCK="$discovered_sock"
-            fi
-            warn_home_base_if_needed
-            if [[ $# -eq 0 ]]; then
-                run_sandbox "${SHELL:-/bin/bash}" -l
-            else
-                run_sandbox "${SHELL:-/bin/bash}" "$@"
-            fi
-            ;;
-        guishell)
-            export DISABLE_WAYLAND="false"
-            export DISABLE_X11="false"
-            export DISABLE_AUDIO="false"
-            export DISABLE_HARDWARE="false"
-            export DISABLE_IPC_SHARE="false"
-            export DISABLE_XDG_RUNTIME="false"
-            export DISABLE_DBUS="false"
-            local app_label="${app_name:-SANDBOX}"
-            _LAUNCHER_SANDBOX_NAME="${app_label} 🎨"
-            export _LAUNCHER_SANDBOX_NAME
-            export SANDBOX_NAME="${app_label} 🎨"
-            warn_home_base_if_needed
-            if [[ $# -eq 0 ]]; then
-                run_sandbox "${SHELL:-/bin/bash}" -l
-            else
-                run_sandbox "${SHELL:-/bin/bash}" "$@"
-            fi
-            ;;
-        *)
-            echo "Unknown command: $cmd" >&2
-            show_help >&2
-            exit 1
-            ;;
-        esac
+        group = ""
+        url_match = re.match(r"^(.*)/(https?://.+)$", spec)
+        if url_match:
+            group = url_match.group(1).rsplit("/", 1)[-1]
+            target = url_match.group(2)
+        elif spec.startswith(("http://", "https://")):
+            target = spec
+        elif "/" in spec:
+            group_path, target = spec.rsplit("/", 1)
+            group = group_path.rsplit("/", 1)[-1]
+        else:
+            target = spec
 
-    else
-        # App Symlink Mode: <app_name> [args...]
-        if [[ "$cmd_name" == "sudo" || "$cmd_name" == "pkexec" ]]; then
-            cmd_sudo "$cmd_name" "$@"
-            exit $?
-        fi
+        if not target:
+            raise RuntimeError(f"Missing target in KeePassXC URI: kpxc://{spec}")
 
-        local real_bin
-        real_bin=$(find_real_binary "$app_name")
-        local target_bin=""
-        if [[ -n "$real_bin" ]]; then
-            target_bin="$real_bin"
-        else
-            target_bin="$app_name"
-        fi
+        if "://" in target:
+            cred_input = f"url={target}\n"
+        elif "." in target or "localhost" in target:
+            cred_input = f"host={target}\nurl=https://{target}\n"
+        else:
+            cred_input = f"host={target}\nurl=https://{target}\npath={target}\n"
 
-        if [[ $# -eq 0 && -n "${LAUNCHER_DEFAULT_ARGS:-}" ]]; then
-            eval "set -- ${LAUNCHER_DEFAULT_ARGS}"
-        fi
+        sock = self.find_socket()
+        cfg_file = self.find_config()
+        self.ensure_caller_whitelisted(cfg_file)
 
-        run_sandbox "$target_bin" "$@"
-    fi
-}
+        args = ["git-credential-keepassxc", "-c", str(cfg_file), "-s", sock]
+        if group:
+            args.extend(["--group", group])
 
-main "$@"
+        if field_name.lower() == "totp":
+            res = self._run_kpxc(args, ["get", "--totp"], cred_input, target)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"KeePassXC TOTP lookup failed for '{target}': {res.stderr.strip()}"
+                )
+            for line in res.stdout.splitlines():
+                if line.startswith("password="):
+                    return line.split("=", 1)[1].strip()
+            raise RuntimeError(f"No TOTP returned for '{target}'.")
+
+        res = self._run_kpxc(args, ["get", "--advanced-fields", "--json"], cred_input, target)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"KeePassXC lookup failed for '{target}': {res.stderr.strip() or res.stdout.strip()}"
+            )
+
+        raw = res.stdout.strip()
+        start = raw.find("{")
+        if start == -1:
+            raise RuntimeError(f"Invalid JSON from git-credential-keepassxc for '{target}'.")
+        data = json.loads(raw[start:])
+        val = self._extract_field(data, field_name)
+        if val is None:
+            raise RuntimeError(f"Field '{field_name}' not found in KeePassXC entry for '{target}'.")
+        return str(val)
+
+    @staticmethod
+    def _extract_field(data: dict[str, Any], field_name: str) -> Any:
+        fl = field_name.lower()
+        if fl in ("password", "username", "url"):
+            return data.get(fl)
+        adv = data.get("string_fields") or data.get("advanced") or {}
+        if not isinstance(adv, dict):
+            return None
+        if field_name in adv:
+            return adv[field_name]
+        if f"KPH: {field_name}" in adv:
+            return adv[f"KPH: {field_name}"]
+        f_clean = fl.removeprefix("kph:").strip()
+        for k, v in adv.items():
+            k_low = str(k).lower()
+            if k_low == fl or k_low.removeprefix("kph:").strip() == f_clean:
+                return v
+        return None
+
+    def resolve_map(self, secrets: dict[str, str]) -> dict[str, str]:
+        """Resolve a dict of ENV_VAR -> URI into ENV_VAR -> plaintext value."""
+        return {k: self.resolve(v) for k, v in secrets.items()}
+
+
+@dataclass
+class EffectiveProfile:
+    """Fully merged execution profile for a single run, service, or binary."""
+
+    app_name: str
+    engine: str
+    persistent_home: str
+    work_dir: str
+    sandbox_name_indicator: str
+    capabilities: dict[str, bool]
+    mounts: MountsConfig
+    expose_sockets: list[MountSpec]
+    env: dict[str, str]
+    secrets: dict[str, str]
+    static_service: bool = False
+    all_access: bool = False
+    sudo_enabled: bool = False
+    session_mode: str = "exec"
+
+
+def format_sandbox_caps(profile: EffectiveProfile) -> str:
+    """Format comma-separated SANDBOX_CAPS string (mode, elevation flags, and active capabilities)."""
+    tokens: list[str] = [profile.session_mode]
+    if profile.sudo_enabled:
+        tokens.append("sudo")
+    if profile.all_access:
+        tokens.append("all_access")
+    for cap, enabled in profile.capabilities.items():
+        if enabled:
+            tokens.append(cap)
+    return ",".join(tokens)
+
+
+def build_effective_profile(
+    cfg: SandboxConfig,
+    *,
+    profile_name: str | None = None,
+    for_service: bool = False,
+    cap_overrides: dict[str, bool] | None = None,
+    cli_mounts: list[str] | None = None,
+    cli_secrets: dict[str, str] | None = None,
+    sandbox_indicator: str | None = None,
+    all_access: bool = False,
+    sudo_enabled: bool = False,
+    session_mode: str | None = None,
+) -> EffectiveProfile:
+    """Merge defaults -> general -> (service | named profile) -> CLI flags."""
+    home = host_home()
+    persistent_home = str(Path(home) / ".local" / "sandbox" / cfg.name)
+    priv_base = resolve_path(cfg.private_basepath)
+    work_dir = str(Path(priv_base) / cfg.name)
+
+    caps = dict(cfg.capabilities)
+    mounts = copy.deepcopy(cfg.mounts)
+    env = merge_env({}, cfg.env)
+    secrets = merge_env({}, cfg.secrets)
+
+    if cfg.install_source:
+        env.setdefault("LAUNCHER_INSTALL_SOURCE", cfg.install_source)
+
+    if for_service:
+        caps = merge_capabilities(caps, cfg.service.capabilities)
+        mounts = merge_mounts(mounts, cfg.service.mounts)
+        env = merge_env(env, cfg.service.env)
+        secrets = merge_env(secrets, cfg.service.secrets)
+        if not cfg.service.capabilities.get("wayland", False):
+            caps["wayland"] = False
+        if not cfg.service.capabilities.get("x11", False):
+            caps["x11"] = False
+    elif profile_name:
+        if profile_name not in cfg.profiles:
+            raise ValueError(f"Profile '{profile_name}' not found in '{cfg.name}' config.")
+        prof = cfg.profiles[profile_name]
+        caps = merge_capabilities(caps, prof.capabilities)
+        mounts = merge_mounts(mounts, prof.mounts)
+        env = merge_env(env, prof.env)
+        secrets = merge_env(secrets, prof.secrets)
+
+    if cap_overrides:
+        caps = merge_capabilities(caps, cap_overrides)
+    if cli_mounts:
+        mounts = merge_mounts(mounts, MountsConfig(extra=list(cli_mounts)))
+    if cli_secrets:
+        secrets = merge_env(secrets, cli_secrets)
+    if sudo_enabled:
+        env["SANDBOX_SUDO_ENABLED"] = "true"
+
+    expanded_env: dict[str, str] = {}
+    for k, v in env.items():
+        expanded_env[k] = resolve_path(v, expanded_env)
+    env = expanded_env
+
+    expose_sockets: list[MountSpec] = []
+    if cfg.isolated_helper.enabled:
+        for sock_item in cfg.isolated_helper.expose_sockets:
+            expose_sockets.append(parse_extra_mount(sock_item, env))
+
+    return EffectiveProfile(
+        app_name=cfg.name,
+        engine=cfg.engine,
+        persistent_home=persistent_home,
+        work_dir=work_dir,
+        sandbox_name_indicator=sandbox_indicator or cfg.name,
+        capabilities=caps,
+        mounts=mounts,
+        expose_sockets=expose_sockets,
+        env=env,
+        secrets=secrets,
+        static_service=for_service,
+        all_access=all_access,
+        sudo_enabled=sudo_enabled,
+        session_mode=session_mode or ("service" if for_service else "exec"),
+    )
+
+
+def initialize_sandbox(profile: EffectiveProfile) -> None:
+    """Create persistent home, workspace, podman containers.conf, and sudo/pkexec stubs."""
+    home = host_home()
+    p_home = Path(profile.persistent_home)
+    w_dir = Path(profile.work_dir)
+    p_home.mkdir(parents=True, exist_ok=True)
+    w_dir.mkdir(parents=True, exist_ok=True)
+
+    if is_under(str(w_dir), home):
+        rel = os.path.relpath(str(w_dir), home)
+        (p_home / rel).mkdir(parents=True, exist_ok=True)
+
+    if profile.capabilities.get("user_podman", False):
+        conf_file = p_home / ".config" / "containers" / "containers.conf"
+        if not conf_file.exists():
+            conf_file.parent.mkdir(parents=True, exist_ok=True)
+            conf_file.write_text(
+                f'[engine]\nremote = true\nactive_service = "default"\n\n'
+                f'[engine.service_destinations.default]\nuri = "unix:///run/user/{host_uid()}/podman/podman.sock"\n',
+                encoding="utf-8",
+            )
+
+    p_bin = p_home / ".local" / "bin"
+    p_bin.mkdir(parents=True, exist_ok=True)
+    current_script = Path(__file__).resolve()
+    dst_script = p_bin / LAUNCHER_NAME
+    if current_script.is_file() and (
+        not dst_script.exists() or current_script.stat().st_mtime > dst_script.stat().st_mtime
+    ):
+        shutil.copy2(current_script, dst_script)
+        os.chmod(dst_script, 0o755)
+    for link_name in ("sudo", "pkexec"):
+        link_path = p_bin / link_name
+        if link_path.is_symlink() or link_path.exists():
+            link_path.unlink()
+        link_path.symlink_to(LAUNCHER_NAME)
+
+    if profile.all_access:
+        (p_home / "real_home").mkdir(exist_ok=True)
+        user_link = p_home / f"real_{os.environ.get('USER', 'user')}"
+        if user_link.is_symlink() or user_link.exists():
+            user_link.unlink()
+        user_link.symlink_to("real_home")
+
+
+def _ensure_mount_target(
+    host_path: str, target_path: str, persistent_home: str, create_host: bool = True
+) -> None:
+    if create_host:
+        try:
+            Path(host_path).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    home = host_home()
+    if target_path.startswith(home + "/"):
+        rel = target_path[len(home) + 1 :]
+        real_target = Path(persistent_home) / rel
+        if real_target.is_symlink():
+            real_target.unlink()
+        try:
+            real_target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+
+def _resolve_private_mount(entry: str, private_basepath: str) -> str:
+    if entry.startswith(("/", "~", "%h", "$HOME")):
+        return resolve_path(entry)
+    return str(Path(resolve_path(private_basepath)) / entry)
+
+
+def _find_kpxc_sockets(xdg_run: str) -> tuple[str | None, str | None]:
+    target = f"{xdg_run}/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer"
+    symlink = f"{xdg_run}/org.keepassxc.KeePassXC.BrowserServer"
+    if os.path.exists(target):
+        return target, (symlink if os.path.lexists(symlink) else None)
+    if os.path.lexists(symlink):
+        return symlink, None
+    return None, None
+
+
+def build_systemd_properties(
+    profile: EffectiveProfile,
+    target_cwd: str,
+    private_basepath: str,
+    resolved_secrets: dict[str, str] | None = None,
+) -> list[str]:
+    """Build systemd unit / systemd-run -p property strings."""
+    home = host_home()
+    host_run = f"/run/user/{host_uid()}"
+    xdg_run = os.environ.get("XDG_RUNTIME_DIR") or host_run
+    caps = profile.capabilities
+    static = profile.static_service
+
+    props = [
+        "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "ProtectSystem=strict",
+        "PrivateTmp=yes",
+        f"TemporaryFileSystem={home}",
+        f"BindPaths={profile.persistent_home}:{home}",
+        f"WorkingDirectory={target_cwd}",
+        f"Environment=HOME={home}",
+        f'Environment="SANDBOX_NAME={profile.sandbox_name_indicator}"',
+        "Environment=SANDBOX_ENGINE=systemd",
+        f"Environment=SANDBOX={profile.app_name}",
+        f"Environment=SANDBOX_CAPS={format_sandbox_caps(profile)}",
+    ]
+
+    cur_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin")
+    local_bin = f"{home}/.local/bin"
+    if local_bin not in cur_path.split(":"):
+        cur_path = f"{local_bin}:{cur_path}"
+    props.append(f"Environment=PATH={cur_path}")
+
+    for k, v in profile.env.items():
+        props.append(f"Environment={k}={v}")
+    if not static:
+        for k, v in os.environ.items():
+            if k not in profile.env and k.startswith(("OMP_", "LIFEOS_")):
+                props.append(f"Environment={k}={v}")
+    if resolved_secrets and not static:
+        for k, v in resolved_secrets.items():
+            props.append(f"Environment={k}={v}")
+
+    props.append(f"BindPaths={profile.work_dir}:{profile.work_dir}")
+
+    if caps.get("hardware", True):
+        props.append("PrivateDevices=no")
+    else:
+        props.append("PrivateDevices=yes")
+        if caps.get("kvm", False) and os.access("/dev/kvm", os.R_OK | os.W_OK):
+            props.append("BindPaths=/dev/kvm:/dev/kvm")
+
+    props.append("PrivateIPC=no" if caps.get("ipc_share", False) else "PrivateIPC=yes")
+    props.extend(
+        [
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectKernelLogs=yes",
+            "ProtectControlGroups=yes",
+            "ProtectClock=yes",
+            "ProtectHostname=yes",
+            "LockPersonality=yes",
+            "RestrictSUIDSGID=no",
+            "KeyringMode=private",
+            "RestrictRealtime=yes",
+            "UMask=0077",
+            "LimitSTACK=infinity",
+            "TasksMax=infinity",
+        ]
+    )
+
+    display = os.environ.get("DISPLAY", "")
+    xauth = os.environ.get("XAUTHORITY", "")
+    xauth_is_xwayland = "/.mutter-Xwaylandauth" in xauth
+    allow_xauth = False
+    if caps.get("x11", False):
+        if display:
+            props.append(f"Environment=DISPLAY={display}")
+        if xauth and os.path.isfile(xauth):
+            if not xauth_is_xwayland or (
+                not static and caps.get("wayland", False) and caps.get("xdg_runtime", True)
+            ):
+                allow_xauth = True
+        if allow_xauth:
+            props.append(f"Environment=XAUTHORITY={xauth}")
+            props.append(f"BindReadOnlyPaths=-{xauth}:{xauth}")
+        if display or allow_xauth:
+            props.append("BindReadOnlyPaths=-/tmp/.X11-unix:/tmp/.X11-unix")
+
+    if profile.all_access:
+        props.append(f"Environment=XDG_RUNTIME_DIR={xdg_run}")
+        if os.path.isdir(host_run):
+            props.append(f"BindPaths={host_run}:{host_run}")
+        if xdg_run != host_run and os.path.isdir(xdg_run):
+            props.append(f"BindPaths={xdg_run}:{xdg_run}")
+    elif caps.get("xdg_runtime", True) and os.path.isdir(xdg_run):
+        props.append(f"Environment=XDG_RUNTIME_DIR={xdg_run}")
+        props.append(f"TemporaryFileSystem={xdg_run}")
+        if caps.get("wayland", False):
+            wl = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+            for suffix in ("", ".lock"):
+                p = f"{xdg_run}/{wl}{suffix}"
+                if static or os.path.exists(p):
+                    props.append(f"BindPaths=-{p}:{p}")
+            if not static and caps.get("x11", False):
+                for auth_f in glob.glob(f"{xdg_run}/.mutter-Xwaylandauth*"):
+                    if auth_f != xauth or not allow_xauth:
+                        props.append(f"BindPaths=-{auth_f}:{auth_f}")
+        if caps.get("audio", False):
+            for item in (
+                "pipewire-0",
+                "pipewire-0.lock",
+                "pipewire-0-manager",
+                "pipewire-0-manager.lock",
+                "pulse",
+            ):
+                p = f"{xdg_run}/{item}"
+                if static or os.path.exists(p):
+                    props.append(f"BindPaths=-{p}:{p}")
+        if caps.get("dbus", False):
+            if static or os.path.exists(f"{xdg_run}/bus"):
+                props.append(f"BindPaths=-{xdg_run}/bus:{xdg_run}/bus")
+            if caps.get("systemd", False) and (static or os.path.isdir(f"{xdg_run}/systemd")):
+                props.append(f"BindPaths=-{xdg_run}/systemd:{xdg_run}/systemd")
+
+    if caps.get("dbus", False) and os.path.exists("/run/dbus/system_bus_socket"):
+        props.append("BindPaths=-/run/dbus/system_bus_socket:/run/dbus/system_bus_socket")
+
+    if caps.get("user_podman", False):
+        podman_sock = f"{host_run}/podman/podman.sock"
+        if static or os.path.exists(podman_sock):
+            props.append(f"BindPaths=-{podman_sock}:{podman_sock}")
+            props.append(f"Environment=CONTAINER_HOST=unix://{podman_sock}")
+
+    if caps.get("ssh_auth", False):
+        ssh_sock = find_ssh_agent_socket()
+        if ssh_sock:
+            props.append(f"Environment=SSH_AUTH_SOCK={ssh_sock}")
+            props.append(f"BindPaths=-{ssh_sock}:{ssh_sock}")
+
+    if caps.get("keepassxc_browser_socket", False):
+        kpxc_sock, kpxc_link = _find_kpxc_sockets(xdg_run)
+        if kpxc_sock:
+            props.append(f"Environment=KEEPASSXC_BROWSER_SOCKET_PATH={kpxc_sock}")
+            if not profile.all_access:
+                props.append(f"BindPaths=-{kpxc_sock}:{kpxc_sock}")
+                if kpxc_link and kpxc_link != kpxc_sock:
+                    props.append(f"BindPaths=-{kpxc_link}:{kpxc_link}")
+
+    if profile.all_access:
+        props.append(f"BindPaths={home}:{home}/real_home")
+        props.append(f"Environment=REAL_HOME={home}/real_home")
+
+    for sock_spec in profile.expose_sockets:
+        key = "BindReadOnlyPaths" if sock_spec.ro else "BindPaths"
+        props.append(f"{key}=-{sock_spec.src}:{sock_spec.dst}")
+
+    for m in profile.mounts.private:
+        mp = _resolve_private_mount(m, private_basepath)
+        _ensure_mount_target(mp, mp, profile.persistent_home)
+        props.append(f"BindPaths={mp}:{mp}")
+
+    for m in profile.mounts.sandbox:
+        if "/" in m:
+            sb_name, subpath = m.split("/", 1)
+            src = f"{home}/.local/sandbox/{sb_name}/{subpath}"
+            dst = f"{home}/{subpath}"
+            _ensure_mount_target(src, dst, profile.persistent_home)
+            props.append(f"BindPaths={src}:{dst}")
+
+    for item in profile.mounts.extra:
+        spec = parse_extra_mount(item, profile.env)
+        _ensure_mount_target(spec.src, spec.dst, profile.persistent_home, create_host=not spec.ro)
+        key = "BindReadOnlyPaths" if spec.ro else "BindPaths"
+        props.append(f"{key}={spec.src}:{spec.dst}")
+
+    return props
+
+
+def build_bwrap_args(
+    profile: EffectiveProfile,
+    target_cwd: str,
+    private_basepath: str,
+    resolved_secrets: dict[str, str] | None = None,
+) -> list[str]:
+    """Build bubblewrap (bwrap) CLI arguments."""
+    home = host_home()
+    host_run = f"/run/user/{host_uid()}"
+    xdg_run = os.environ.get("XDG_RUNTIME_DIR") or host_run
+    caps = profile.capabilities
+
+    args: list[str] = [
+        "--die-with-parent",
+        "--new-session",
+        "--ro-bind",
+        "/",
+        "/",
+        "--tmpfs",
+        "/tmp",
+        "--ro-bind",
+        "/sys",
+        "/sys",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        home,
+        "--bind",
+        profile.persistent_home,
+        home,
+        "--bind",
+        profile.work_dir,
+        profile.work_dir,
+        "--setenv",
+        "HOME",
+        home,
+        "--setenv",
+        "SANDBOX_NAME",
+        profile.sandbox_name_indicator,
+        "--setenv",
+        "SANDBOX_ENGINE",
+        "bwrap",
+        "--setenv",
+        "SANDBOX",
+        profile.app_name,
+        "--setenv",
+        "SANDBOX_CAPS",
+        format_sandbox_caps(profile),
+    ]
+
+    cur_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin")
+    local_bin = f"{home}/.local/bin"
+    if local_bin not in cur_path.split(":"):
+        cur_path = f"{local_bin}:{cur_path}"
+    args.extend(["--setenv", "PATH", cur_path])
+
+    for k, v in profile.env.items():
+        args.extend(["--setenv", k, v])
+    if resolved_secrets:
+        for k, v in resolved_secrets.items():
+            args.extend(["--setenv", k, v])
+
+    if caps.get("hardware", True):
+        args.extend(["--dev-bind", "/dev", "/dev"])
+    else:
+        args.extend(["--dev", "/dev"])
+        if caps.get("kvm", False) and os.access("/dev/kvm", os.R_OK | os.W_OK):
+            args.extend(["--dev-bind", "/dev/kvm", "/dev/kvm"])
+
+    if caps.get("user_podman", False):
+        podman_sock = f"{host_run}/podman/podman.sock"
+        if _is_socket(podman_sock):
+            args.extend(
+                [
+                    "--bind-try",
+                    podman_sock,
+                    podman_sock,
+                    "--setenv",
+                    "CONTAINER_HOST",
+                    f"unix://{podman_sock}",
+                ]
+            )
+
+    ipc_share = caps.get("ipc_share", False)
+    pid_share = caps.get("pid_share", False)
+    if not ipc_share and not pid_share:
+        args.append("--unshare-all")
+    else:
+        args.extend(["--unshare-user", "--unshare-net", "--unshare-uts", "--unshare-cgroup-try"])
+        if not ipc_share:
+            args.append("--unshare-ipc")
+        if not pid_share:
+            args.append("--unshare-pid")
+    args.append("--share-net")
+
+    display = os.environ.get("DISPLAY", "")
+    xauth = os.environ.get("XAUTHORITY", "")
+    xauth_is_xwayland = "/.mutter-Xwaylandauth" in xauth
+    allow_xauth = False
+    if caps.get("x11", False):
+        if display:
+            args.extend(["--setenv", "DISPLAY", display])
+        if xauth and os.path.isfile(xauth):
+            if not xauth_is_xwayland or (
+                caps.get("wayland", False) and caps.get("xdg_runtime", True)
+            ):
+                allow_xauth = True
+        if allow_xauth:
+            args.extend(["--setenv", "XAUTHORITY", xauth, "--ro-bind", xauth, xauth])
+        if (display or allow_xauth) and os.path.isdir("/tmp/.X11-unix"):
+            args.extend(["--ro-bind-try", "/tmp/.X11-unix", "/tmp/.X11-unix"])
+
+    if profile.all_access:
+        if os.path.isdir(host_run):
+            args.extend(["--bind", host_run, host_run])
+        if xdg_run != host_run and os.path.isdir(xdg_run):
+            args.extend(["--bind", xdg_run, xdg_run])
+        args.extend(["--setenv", "XDG_RUNTIME_DIR", xdg_run])
+    elif caps.get("xdg_runtime", True) and os.path.isdir(xdg_run):
+        args.extend(["--tmpfs", xdg_run, "--setenv", "XDG_RUNTIME_DIR", xdg_run])
+        if caps.get("wayland", False):
+            wl = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+            for suffix in ("", ".lock"):
+                p = f"{xdg_run}/{wl}{suffix}"
+                if os.path.exists(p):
+                    args.extend(["--bind", p, p])
+            if caps.get("x11", False):
+                for auth_f in glob.glob(f"{xdg_run}/.mutter-Xwaylandauth*"):
+                    if auth_f != xauth or not allow_xauth:
+                        args.extend(["--bind", auth_f, auth_f])
+        if caps.get("audio", False):
+            for item in (
+                "pipewire-0",
+                "pipewire-0.lock",
+                "pipewire-0-manager",
+                "pipewire-0-manager.lock",
+                "pulse",
+            ):
+                p = f"{xdg_run}/{item}"
+                if os.path.exists(p):
+                    args.extend(["--bind", p, p])
+        if caps.get("dbus", False):
+            if os.path.exists(f"{xdg_run}/bus"):
+                args.extend(["--bind", f"{xdg_run}/bus", f"{xdg_run}/bus"])
+            if caps.get("systemd", False) and os.path.isdir(f"{xdg_run}/systemd"):
+                args.extend(["--bind", f"{xdg_run}/systemd", f"{xdg_run}/systemd"])
+
+    if caps.get("dbus", False) and os.path.exists("/run/dbus/system_bus_socket"):
+        args.extend(["--ro-bind-try", "/run/dbus/system_bus_socket", "/run/dbus/system_bus_socket"])
+
+    if caps.get("ssh_auth", False):
+        ssh_sock = find_ssh_agent_socket()
+        if ssh_sock:
+            args.extend(["--setenv", "SSH_AUTH_SOCK", ssh_sock])
+            sock_dir = os.path.dirname(ssh_sock)
+            if sock_dir and sock_dir not in ("/", "."):
+                args.extend(["--dir", sock_dir])
+            args.extend(["--bind", ssh_sock, ssh_sock])
+
+    if caps.get("keepassxc_browser_socket", False):
+        kpxc_sock, kpxc_link = _find_kpxc_sockets(xdg_run)
+        if kpxc_sock:
+            args.extend(["--setenv", "KEEPASSXC_BROWSER_SOCKET_PATH", kpxc_sock])
+            if not profile.all_access:
+                for s in [p for p in (kpxc_sock, kpxc_link) if p]:
+                    sdir = os.path.dirname(s)
+                    if sdir and sdir not in ("/", "."):
+                        args.extend(["--dir", sdir])
+                    args.extend(["--bind", s, s])
+
+    if profile.all_access:
+        args.extend(
+            ["--bind", home, f"{home}/real_home", "--setenv", "REAL_HOME", f"{home}/real_home"]
+        )
+
+    for sock_spec in profile.expose_sockets:
+        flag = "--ro-bind-try" if sock_spec.ro else "--bind-try"
+        args.extend([flag, sock_spec.src, sock_spec.dst])
+
+    for m in profile.mounts.private:
+        mp = _resolve_private_mount(m, private_basepath)
+        _ensure_mount_target(mp, mp, profile.persistent_home)
+        args.extend(["--bind", mp, mp])
+
+    for m in profile.mounts.sandbox:
+        if "/" in m:
+            sb_name, subpath = m.split("/", 1)
+            src = f"{home}/.local/sandbox/{sb_name}/{subpath}"
+            dst = f"{home}/{subpath}"
+            _ensure_mount_target(src, dst, profile.persistent_home)
+            args.extend(["--bind", src, dst])
+
+    for item in profile.mounts.extra:
+        spec = parse_extra_mount(item, profile.env)
+        _ensure_mount_target(spec.src, spec.dst, profile.persistent_home, create_host=not spec.ro)
+        flag = "--ro-bind" if spec.ro else "--bind"
+        args.extend([flag, spec.src, spec.dst])
+
+    args.extend(["--chdir", target_cwd])
+    return args
+
+
+def resolve_target_cwd(
+    profile: EffectiveProfile, private_basepath: str, host_cwd: str | None = None
+) -> str:
+    """Map host CWD to the corresponding path inside the sandbox."""
+    cwd = host_cwd or os.getcwd()
+    home = host_home()
+
+    if is_under(cwd, profile.persistent_home):
+        rel = os.path.relpath(cwd, profile.persistent_home)
+        return home if rel == "." else f"{home}/{rel}"
+    if is_under(cwd, profile.work_dir):
+        rel = os.path.relpath(cwd, profile.work_dir)
+        return profile.work_dir if rel == "." else f"{profile.work_dir}/{rel}"
+    for item in profile.mounts.extra:
+        spec = parse_extra_mount(item, profile.env)
+        if is_under(cwd, spec.src):
+            rel = os.path.relpath(cwd, spec.src)
+            return spec.dst if rel == "." else f"{spec.dst}/{rel}"
+    for m in profile.mounts.sandbox:
+        if "/" in m:
+            sb_name, subpath = m.split("/", 1)
+            src = f"{home}/.local/sandbox/{sb_name}/{subpath}"
+            if is_under(cwd, src):
+                rel = os.path.relpath(cwd, src)
+                return f"{home}/{subpath}" if rel == "." else f"{home}/{subpath}/{rel}"
+    for m in profile.mounts.private:
+        mp = _resolve_private_mount(m, private_basepath)
+        if is_under(cwd, mp):
+            rel = os.path.relpath(cwd, mp)
+            return mp if rel == "." else f"{mp}/{rel}"
+    real_home = os.path.realpath(home)
+    real_cwd = os.path.realpath(cwd)
+    if is_under(real_cwd, real_home):
+        rel = os.path.relpath(real_cwd, real_home)
+        mapped = home if rel == "." else f"{home}/{rel}"
+        check = Path(profile.persistent_home) if rel == "." else Path(profile.persistent_home) / rel
+        if not check.is_dir() and profile.all_access:
+            return f"{home}/real_home" if rel == "." else f"{home}/real_home/{rel}"
+        return mapped
+    return cwd
+
+
+def run_sandbox(
+    cfg: SandboxConfig,
+    profile: EffectiveProfile,
+    cmd: list[str],
+    *,
+    resolve_secrets: bool = True,
+) -> int:
+    """Execute cmd inside the configured sandbox engine (systemd-run or bwrap)."""
+    initialize_sandbox(profile)
+    engine = profile.engine
+    if engine == "systemd":
+        if not is_systemd_running():
+            print(
+                "Error: systemd user manager is not reachable but engine=systemd was set.",
+                file=sys.stderr,
+            )
+            return 1
+    elif engine != "bwrap":
+        engine = "systemd" if is_systemd_running() else "bwrap"
+
+    try:
+        resolved_secrets = (
+            SecretResolver().resolve_map(profile.secrets)
+            if (resolve_secrets and profile.secrets)
+            else {}
+        )
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    target_cwd = resolve_target_cwd(profile, cfg.private_basepath)
+
+    if engine == "systemd":
+        props = build_systemd_properties(
+            profile, target_cwd, cfg.private_basepath, resolved_secrets
+        )
+        full_cmd = [
+            "systemd-run",
+            "--user",
+            "--pty",
+            "--wait",
+            "--collect",
+            "--quiet",
+            "-p",
+            "Type=exec",
+        ]
+        for prop in props:
+            full_cmd.extend(["-p", prop])
+        full_cmd.append("--")
+        full_cmd.extend(cmd)
+        return subprocess.run(full_cmd, check=False).returncode
+
+    if not shutil.which("bwrap"):
+        print("Error: bubblewrap (bwrap) is not installed or not in PATH.", file=sys.stderr)
+        return 1
+    bwrap_args = build_bwrap_args(profile, target_cwd, cfg.private_basepath, resolved_secrets)
+    return subprocess.run(["bwrap", *bwrap_args, "--", *cmd], check=False).returncode
+
+
+def render_service_unit(cfg: SandboxConfig) -> str:
+    """Render ~/.config/systemd/user/<name>.service with optional isolated_helper dependency."""
+    profile = build_effective_profile(cfg, for_service=True)
+    workdir = resolve_path(cfg.service.workdir or profile.work_dir, profile.env)
+    props = build_systemd_properties(profile, workdir, cfg.private_basepath)
+
+    launcher_bin = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
+    main_parts = [
+        resolve_path(cfg.service.cmd, profile.env),
+        *[resolve_path(a, profile.env) for a in cfg.service.args],
+    ]
+    if profile.secrets:
+        main_parts = [launcher_bin, "secret-run", cfg.name, "--", *main_parts]
+
+    if cfg.service.sidecars:
+        snippets: list[str] = []
+        kill_vars = ["$$MAIN_PID"]
+        for idx, sc in enumerate(cfg.service.sidecars):
+            sc_env = merge_env(profile.env, sc.env)
+            unset_keys = [k for k, v in sc.env.items() if v is None]
+            env_flags = " ".join(f"-u {shlex.quote(k)}" for k in unset_keys)
+            set_flags = " ".join(
+                f"{shlex.quote(k)}={shlex.quote(v)}"
+                for k, v in sc_env.items()
+                if sc.env.get(k) is not None
+            )
+            sc_cmd = shlex.join(
+                [resolve_path(sc.cmd, sc_env), *[resolve_path(a, sc_env) for a in sc.args]]
+            )
+            prefix = f"env {env_flags} {set_flags}".strip()
+            snippets.append(f"{prefix} {sc_cmd} & SIDECAR_PID_{idx}=$$!;")
+            kill_vars.append(f"$$SIDECAR_PID_{idx}")
+        trap = f'trap "kill {" ".join(kill_vars)} 2>/dev/null || true" EXIT;'
+        exec_start = f"/bin/bash -c '{trap} {shlex.join(main_parts)} & MAIN_PID=$$!; {' '.join(snippets)} wait -n'"
+    else:
+        exec_start = shlex.join(main_parts)
+
+    helper_lines = ""
+    if cfg.isolated_helper.enabled and cfg.isolated_helper.cmd:
+        helper_lines = f"Wants={cfg.name}-helper.service\nAfter={cfg.name}-helper.service\n"
+
+    props_block = "\n".join(props)
+    return (
+        f"[Unit]\n"
+        f"Description=Sandbox Service - {cfg.name}\n"
+        f"After=network-online.target\n"
+        f"Wants=network-online.target\n"
+        f"{helper_lines}"
+        f"StartLimitIntervalSec=40\n"
+        f"StartLimitBurst=4\n\n"
+        f"[Service]\n"
+        f"Type=simple\n"
+        f"{props_block}\n"
+        f"ExecStart={exec_start}\n"
+        f"Restart=always\n"
+        f"RestartSec=60\n"
+        f"RestartMaxDelaySec=300\n"
+        f"RestartSteps=5\n"
+        f"KillMode=mixed\n"
+        f"KillSignal=SIGTERM\n"
+        f"TimeoutStopSec=30\n"
+        f"StandardOutput=journal\n"
+        f"StandardError=journal\n"
+        f"SyslogIdentifier={cfg.name}\n\n"
+        f"[Install]\n"
+        f"WantedBy=default.target\n"
+    )
+
+
+def render_isolated_helper_unit(cfg: SandboxConfig) -> str:
+    """Render ~/.config/systemd/user/<name>-helper.service (unsandboxed host companion)."""
+    hlp = cfg.isolated_helper
+    env = merge_env(
+        {"LAUNCHER_INSTALL_SOURCE": cfg.install_source} if cfg.install_source else {}, hlp.env
+    )
+    secrets = merge_env({}, hlp.secrets)
+    launcher_bin = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
+    parts = [resolve_path(hlp.cmd, env), *[resolve_path(a, env) for a in hlp.args]]
+    if secrets:
+        parts = [launcher_bin, "secret-run", cfg.name, "--helper", "--", *parts]
+    env_lines = "\n".join(f"Environment={k}={v}" for k, v in env.items())
+    if env_lines:
+        env_lines += "\n"
+    return (
+        f"[Unit]\n"
+        f"Description=Isolated Host Helper - {cfg.name}\n"
+        f"PartOf={cfg.name}.service\n"
+        f"Before={cfg.name}.service\n\n"
+        f"[Service]\n"
+        f"Type=simple\n"
+        f"{env_lines}"
+        f"ExecStart={shlex.join(parts)}\n"
+        f"Restart=always\n"
+        f"RestartSec=5\n"
+        f"SyslogIdentifier={cfg.name}-helper\n\n"
+        f"[Install]\n"
+        f"WantedBy={cfg.name}.service\n"
+    )
+
+
+def render_desktop_entry(entry: DesktopEntryConfig) -> str:
+    """Render a FreeDesktop .desktop entry file."""
+    exec_resolved = resolve_path(entry.exec_cmd)
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={entry.name}",
+        f"Comment={entry.comment}",
+        f"Exec={exec_resolved}",
+    ]
+    if entry.try_exec:
+        lines.append(f"TryExec={resolve_path(entry.try_exec)}")
+    if entry.icon:
+        lines.append(f"Icon={entry.icon}")
+    lines.append(f"Terminal={'true' if entry.terminal else 'false'}")
+    lines.append(f"Categories={entry.categories}")
+    lines.append(f"StartupNotify={'true' if entry.startup_notify else 'false'}")
+    if entry.mime_types:
+        lines.append(f"MimeType={';'.join(entry.mime_types)};")
+    if entry.no_display:
+        lines.append("NoDisplay=true")
+    return "\n".join(lines) + "\n"
+
+
+def write_units_and_desktops(cfg: SandboxConfig) -> None:
+    """Write systemd service/helper units and GUI desktop entries."""
+    u_dir = systemd_user_dir()
+    u_dir.mkdir(parents=True, exist_ok=True)
+    svc_file = u_dir / f"{cfg.name}.service"
+    svc_file.write_text(render_service_unit(cfg), encoding="utf-8")
+
+    hlp_file = u_dir / f"{cfg.name}-helper.service"
+    if cfg.isolated_helper.enabled and cfg.isolated_helper.cmd:
+        hlp_file.write_text(render_isolated_helper_unit(cfg), encoding="utf-8")
+    elif hlp_file.exists():
+        hlp_file.unlink()
+
+    app_dir = Path(host_home()) / ".local" / "share" / "applications"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    for entry in cfg.desktop:
+        df = app_dir / f"{entry.id}.desktop"
+        df.write_text(render_desktop_entry(entry), encoding="utf-8")
+        os.chmod(df, 0o644)
+
+
+def default_yaml_template(app_name: str) -> dict[str, Any]:
+    """Generate a clean starter YAML config for a new sandbox."""
+    return {
+        "schema_version": 1,
+        "name": app_name,
+        "engine": "auto",
+        "private_basepath": "~/agent-private",
+        "init_default_project": False,
+        "general": {
+            "capabilities": dict(DEFAULT_CAPABILITIES),
+            "mounts": {
+                "private": [],
+                "sandbox": [],
+                "extra": ["~/agent-shared:agent-shared", "/data/download:download"],
+            },
+            "env": {},
+            "secrets": {},
+        },
+        "profiles": {},
+        "hooks": {"run_uninstall_before_install": True, "uninstall": [], "install": []},
+        "service": {
+            "enabled": False,
+            "cmd": "sleep",
+            "args": ["10"],
+            "capabilities": {},
+            "mounts": {},
+            "env": {},
+            "secrets": {},
+            "sidecars": [],
+        },
+        "isolated_helper": {
+            "enabled": False,
+            "cmd": "",
+            "args": [],
+            "expose_sockets": [],
+            "mounts": {},
+            "env": {},
+            "secrets": {},
+        },
+        "wrapper": [app_name],
+        "desktop": [],
+    }
+
+
+def _parse_secret_flag(raw: str) -> tuple[str, str]:
+    if "=" not in raw:
+        raise ValueError(f"--secret requires KEY=URI format, got: '{raw}'")
+    k, v = raw.split("=", 1)
+    return k.strip(), v.strip()
+
+
+def cmd_install(args: list[str]) -> int:
+    """Install sandbox directories, YAML config, binary stubs, units, desktops, and hooks."""
+    no_git_config = False
+    new_config = False
+    new_config_from: str | None = None
+    no_start = False
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--no-git-config":
+            no_git_config = True
+        elif tok == "--new-config":
+            new_config = True
+        elif tok == "--no-start":
+            no_start = True
+        elif tok == "--new-config-from":
+            i += 1
+            if i >= len(args):
+                print("Error: --new-config-from requires a path.", file=sys.stderr)
+                return 1
+            new_config_from = args[i]
+        else:
+            positional.append(tok)
+        i += 1
+
+    if not positional:
+        print(
+            "Usage: sandbox-ctl install <app_name> [--no-git-config] [--new-config | --new-config-from <path>] [--no-start]",
+            file=sys.stderr,
+        )
+        return 1
+    if new_config and new_config_from:
+        print("Error: --new-config and --new-config-from are mutually exclusive.", file=sys.stderr)
+        return 1
+
+    app_name = positional[0]
+    yml_target = systemd_user_dir() / f"{app_name}.yml"
+    yml_target.parent.mkdir(parents=True, exist_ok=True)
+
+    if new_config_from:
+        src = Path(new_config_from)
+        if src.is_dir():
+            cand = src / f"{app_name}.yml"
+            if not cand.is_file():
+                print(f"Error: '{src}' does not contain '{app_name}.yml'.", file=sys.stderr)
+                return 1
+            src = cand
+            install_source_dir = str(src.parent.resolve())
+        elif src.is_file():
+            install_source_dir = str(src.parent.resolve())
+        else:
+            print(f"Error: '{src}' not found.", file=sys.stderr)
+            return 1
+        data = _yaml_load(src.read_text(encoding="utf-8"))
+        data["install_source"] = install_source_dir
+        yml_target.write_text(_yaml_dump(data), encoding="utf-8")
+        os.chmod(yml_target, 0o600)
+    elif new_config or not yml_target.is_file():
+        yml_target.write_text(_yaml_dump(default_yaml_template(app_name)), encoding="utf-8")
+        os.chmod(yml_target, 0o600)
+
+    cfg = load_config(app_name)
+    profile = build_effective_profile(cfg)
+    initialize_sandbox(profile)
+
+    if not no_git_config:
+        host_gc = Path(host_home()) / ".gitconfig"
+        sb_gc = Path(profile.persistent_home) / ".gitconfig"
+        if host_gc.is_file() and not sb_gc.exists():
+            shutil.copy2(host_gc, sb_gc)
+
+    if cfg.init_default_project:
+        dp = Path(profile.work_dir) / "default"
+        dp.mkdir(parents=True, exist_ok=True)
+        if not (dp / ".git").exists():
+            subprocess.run(["git", "-C", str(dp), "init"], check=False)
+
+    bin_dir = Path(host_home()) / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script_target = bin_dir / LAUNCHER_NAME
+    cur_script = Path(__file__).resolve()
+    if cur_script != script_target.resolve():
+        shutil.copy2(cur_script, script_target)
+        os.chmod(script_target, 0o755)
+
+    stub_script = Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME
+    wrappers = cfg.wrapper if cfg.wrapper else [WrapperConfig(name=cfg.name)]
+    for w in wrappers:
+        wrapper = bin_dir / w.name
+        if wrapper.is_symlink():
+            wrapper.unlink()
+        if not wrapper.exists() or "# Generated by sandbox-ctl" in wrapper.read_text(
+            encoding="utf-8", errors="ignore"
+        ):
+            prof_flag = f" --profile {shlex.quote(w.profile)}" if w.profile else ""
+            wrapper.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"# Generated by sandbox-ctl for sandbox: {cfg.name}\n"
+                f'exec {shlex.quote(str(stub_script))} run{prof_flag} {shlex.quote(cfg.name)} {shlex.quote(w.name)} "$@"\n',
+                encoding="utf-8",
+            )
+            os.chmod(wrapper, 0o755)
+        else:
+            print(f"File exists at {wrapper} and is not managed by sandbox-ctl (skipping).")
+
+    write_units_and_desktops(cfg)
+
+    cmds_to_run: list[str] = []
+    if cfg.hooks.run_uninstall_before_install:
+        cmds_to_run.extend(cfg.hooks.uninstall)
+    cmds_to_run.extend(cfg.hooks.install)
+    for hook_cmd in cmds_to_run:
+        if hook_cmd.strip():
+            rc = run_sandbox(cfg, profile, ["/bin/bash", "-c", hook_cmd], resolve_secrets=False)
+            if rc != 0:
+                print(f"Warning: hook failed (rc={rc}): {hook_cmd}", file=sys.stderr)
+
+    if is_systemd_running():
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        if cfg.service.enabled:
+            subprocess.run(["systemctl", "--user", "enable", f"{cfg.name}.service"], check=False)
+            if no_start:
+                subprocess.run(["systemctl", "--user", "stop", f"{cfg.name}.service"], check=False)
+            else:
+                subprocess.run(
+                    ["systemctl", "--user", "restart", f"{cfg.name}.service"], check=False
+                )
+    print(f"Installed sandbox '{cfg.name}' (config: {yml_target}, home: {profile.persistent_home})")
+    return 0
+
+
+def cmd_uninstall(app_name: str) -> int:
+    """Stop/disable services, run uninstall hooks, and remove stubs, units, and desktop entries."""
+    cfg = load_config(app_name)
+    profile = build_effective_profile(cfg)
+    if is_systemd_running():
+        for unit in (f"{cfg.name}.service", f"{cfg.name}-helper.service"):
+            subprocess.run(["systemctl", "--user", "stop", unit], check=False)
+            subprocess.run(["systemctl", "--user", "disable", unit], check=False)
+    for hook_cmd in cfg.hooks.uninstall:
+        if hook_cmd.strip():
+            run_sandbox(cfg, profile, ["/bin/bash", "-c", hook_cmd], resolve_secrets=False)
+
+    bin_dir = Path(host_home()) / ".local" / "bin"
+    for stub in [w.name for w in cfg.wrapper] if cfg.wrapper else [cfg.name]:
+        wrapper = bin_dir / stub
+        if wrapper.is_symlink() and os.readlink(wrapper) == LAUNCHER_NAME:
+            wrapper.unlink()
+        elif (
+            wrapper.is_file()
+            and f"# Generated by sandbox-ctl for sandbox: {cfg.name}"
+            in wrapper.read_text(encoding="utf-8", errors="ignore")
+        ):
+            wrapper.unlink()
+
+    for unit in (f"{cfg.name}.service", f"{cfg.name}-helper.service"):
+        p = systemd_user_dir() / unit
+        if p.exists():
+            p.unlink()
+
+    app_dir = Path(host_home()) / ".local" / "share" / "applications"
+    for entry in cfg.desktop:
+        df = app_dir / f"{entry.id}.desktop"
+        if df.exists():
+            df.unlink()
+
+    if is_systemd_running():
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    print(f"Uninstalled sandbox '{cfg.name}' (persistent data preserved).")
+    return 0
+
+
+def cmd_sudo(caller: str, argv: list[str]) -> int:
+    """Execute command as root via host Polkit desktop escalation (fail-closed)."""
+    if os.environ.get("SANDBOX_SUDO_ENABLED", "false") != "true":
+        print(
+            f"{caller}: Privilege escalation is disabled in this sandbox session.", file=sys.stderr
+        )
+        print(
+            "      To enable, restart with: sandbox-ctl hotshell --sudo ${SANDBOX:-<app_name>}",
+            file=sys.stderr,
+        )
+        return 1
+
+    io_mode = "--pty" if (sys.stdin.isatty() and sys.stdout.isatty()) else "--pipe"
+    target_user = ""
+    ask_password = True
+    pass_args: list[str] = []
+
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-u", "--user"):
+            if i + 1 >= len(argv):
+                print(f"{caller}: option requires an argument -- 'u'", file=sys.stderr)
+                return 1
+            target_user = argv[i + 1]
+            i += 2
+        elif tok in ("-n", "--non-interactive"):
+            ask_password = False
+            i += 1
+        elif tok in ("-i", "-s", "--shell"):
+            i += 1
+            if i >= len(argv):
+                pass_args = [os.environ.get("SHELL", "/bin/bash"), "-l"]
+                break
+        elif tok in ("-v", "--validate"):
+            pass_args = ["true"]
+            break
+        elif tok in ("-k", "--reset-timestamp"):
+            return 0
+        elif tok == "--":
+            pass_args = argv[i + 1 :]
+            break
+        else:
+            pass_args = argv[i:]
+            break
+
+    if not pass_args:
+        pass_args = [os.environ.get("SHELL", "/bin/bash"), "-l"]
+
+    unit_name = f"sandbox-sudo-{time.time_ns()}.service"
+    env = dict(os.environ)
+    env.setdefault("SYSTEMD_BUS_TIMEOUT", "infinity")
+
+    run_opts = [
+        "systemd-run",
+        f"--unit={unit_name}",
+        "--slice=sandbox-sudo.slice",
+        "--quiet",
+        "--same-dir",
+        "--wait",
+        io_mode,
+    ]
+    if not ask_password:
+        run_opts.append("--no-ask-password")
+    if target_user:
+        run_opts.append(f"--uid={target_user}")
+    for fwd in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "TERM"):
+        if env.get(fwd):
+            run_opts.append(f"--setenv={fwd}={env[fwd]}")
+    run_opts.append("--")
+    run_opts.extend(pass_args)
+    return subprocess.run(run_opts, env=env, check=False).returncode
+
+
+def render_polkit_sudo_rule() -> str:
+    """Render safe Polkit rule for sandbox-sudo without the pre-armed cache bypass bug."""
+    return (
+        "/* -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*- */\n"
+        "// Scoped Polkit rule for sandbox-ctl hotshell --sudo (always authenticates admin).\n"
+        "polkit.addRule(function(action, subject) {\n"
+        '    if (action.id !== "org.freedesktop.systemd1.manage-units") {\n'
+        "        return null;\n"
+        "    }\n"
+        '    var unit = action.lookup("unit");\n'
+        '    if (!unit || unit.indexOf("sandbox-sudo") !== 0) {\n'
+        "        return null;\n"
+        "    }\n"
+        '    if (!subject.isInGroup("wheel")) {\n'
+        "        return polkit.Result.NO;\n"
+        "    }\n"
+        "    return polkit.Result.AUTH_ADMIN;\n"
+        "});\n"
+    )
+
+
+def cmd_system(args: list[str]) -> int:
+    """Manage host system Polkit rules (sandbox-sudo.rules)."""
+    if len(args) < 2 or args[0] not in (
+        "sandbox-sudo.rules",
+        "sandbox-sudo",
+        "40-sandbox-sudo.rules",
+    ):
+        print(
+            "Usage: sandbox-ctl system sandbox-sudo.rules <install|uninstall|status|cat>",
+            file=sys.stderr,
+        )
+        return 1
+    action = args[1]
+    rule_file = Path("/etc/polkit-1/rules.d/40-sandbox-sudo.rules")
+    content = render_polkit_sudo_rule()
+    if action == "cat":
+        sys.stdout.write(content)
+        return 0
+    sudo_prefix = [] if os.geteuid() == 0 else (["sudo"] if shutil.which("sudo") else ["pkexec"])
+    if action == "status":
+        if rule_file.is_file():
+            print(f"Status: INSTALLED ({rule_file})")
+            return 0
+        if sudo_prefix:
+            res = subprocess.run([*sudo_prefix, "test", "-f", str(rule_file)], check=False)
+            if res.returncode == 0:
+                print(f"Status: INSTALLED ({rule_file})")
+                return 0
+        print(f"Status: NOT INSTALLED ({rule_file})")
+        return 0
+    if action == "install":
+        subprocess.run([*sudo_prefix, "mkdir", "-p", str(rule_file.parent)], check=True)
+        subprocess.run(
+            [*sudo_prefix, "tee", str(rule_file)],
+            input=content,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        subprocess.run([*sudo_prefix, "chmod", "644", str(rule_file)], check=True)
+        print(f"Installed {rule_file}")
+        return 0
+    if action == "uninstall":
+        subprocess.run([*sudo_prefix, "rm", "-f", str(rule_file)], check=True)
+        print(f"Removed {rule_file}")
+        return 0
+    print(f"Error: Unknown action '{action}'.", file=sys.stderr)
+    return 1
+
+
+def _extract_common_flags(
+    argv: list[str],
+) -> tuple[list[str], dict[str, str], dict[str, bool], str | None, list[str]]:
+    """Extract --profile, --mount, --secret, --gui, --sudo, and --all-access flags."""
+    cli_mounts: list[str] = []
+    cli_secrets: dict[str, str] = {}
+    flags: dict[str, bool] = {"all_access": False, "gui": False, "sudo": False}
+    profile_name: str | None = None
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            rest.extend(argv[i + 1 :])
+            break
+        if tok == "--profile" and i + 1 < len(argv):
+            profile_name = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--profile="):
+            profile_name = tok.split("=", 1)[1]
+        elif tok == "--mount":
+            i += 1
+            cli_mounts.append(argv[i])
+        elif tok.startswith("--mount="):
+            cli_mounts.append(tok.split("=", 1)[1])
+        elif tok == "--secret":
+            i += 1
+            k, v = _parse_secret_flag(argv[i])
+            cli_secrets[k] = v
+        elif tok.startswith("--secret="):
+            k, v = _parse_secret_flag(tok.split("=", 1)[1])
+            cli_secrets[k] = v
+        elif tok == "--all-access":
+            flags["all_access"] = True
+        elif tok == "--gui":
+            flags["gui"] = True
+        elif tok in ("--sudo", "--admin"):
+            flags["sudo"] = True
+        else:
+            rest.append(tok)
+        i += 1
+    return cli_mounts, cli_secrets, flags, profile_name, rest
+
+
+def cmd_secret(args: list[str]) -> int:
+    """Manage dedicated KeePassXC config & secret lookups (install/sync, uninstall/unsync, status, get)."""
+    if not args:
+        print(
+            "Usage: sandbox-ctl secret <install|sync|uninstall|unsync|status|get> [args...]",
+            file=sys.stderr,
+        )
+        return 1
+
+    action = args[0]
+    rest = args[1:]
+    resolver = SecretResolver()
+    cfg_file = resolver.dedicated_config_path()
+
+    if action == "get":
+        if not rest:
+            print("Usage: sandbox-ctl secret get <URI>", file=sys.stderr)
+            return 1
+        sys.stdout.write(resolver.resolve(rest[0]))
+        return 0
+
+    if action in ("install", "sync"):
+        group = ""
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--group" and i + 1 < len(rest):
+                group = rest[i + 1]
+                i += 2
+            else:
+                i += 1
+        sock = resolver.find_socket()
+        resolver.ensure_caller_whitelisted(cfg_file)
+        cmd = ["git-credential-keepassxc", "-c", str(cfg_file), "-s", sock, "configure"]
+        if group:
+            cmd.extend(["--group", group])
+        print(f"Pairing sandbox-ctl KeePassXC config at {cfg_file} (socket: {sock})...")
+        rc = subprocess.run(cmd, check=False).returncode
+        resolver.ensure_caller_whitelisted(cfg_file)
+        return rc
+
+    if action in ("uninstall", "unsync"):
+        if cfg_file.is_file():
+            cfg_file.unlink()
+            print(f"Removed {cfg_file}")
+        else:
+            print(f"{cfg_file} is not installed (nothing to do).")
+        return 0
+
+    if action == "status":
+        try:
+            sock = resolver.find_socket()
+            print(f"KeePassXC Socket: CONNECTED ({sock})")
+        except RuntimeError as exc:
+            print(f"KeePassXC Socket: UNAVAILABLE ({exc})")
+        if cfg_file.is_file():
+            try:
+                data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+            dbs = [d.get("id", "?") for d in (data.get("databases") or []) if isinstance(d, dict)]
+            callers = [
+                c.get("path", "?") for c in (data.get("callers") or []) if isinstance(c, dict)
+            ]
+            print(f"Config: INSTALLED ({cfg_file})")
+            print(f"Paired databases: {dbs or 'none'}")
+            print(f"Allowed callers: {callers}")
+        else:
+            print(f"Config: NOT INSTALLED ({cfg_file})")
+        return 0
+
+    print(f"Error: Unknown secret action '{action}'.", file=sys.stderr)
+    return 1
+
+
+def cmd_secret_run(args: list[str]) -> int:
+    """Resolve service or isolated_helper secrets in memory and exec target command."""
+    is_helper = False
+    filtered: list[str] = []
+    sep_idx = args.index("--") if "--" in args else -1
+    if sep_idx == -1 or sep_idx < 1:
+        print(
+            "Usage: sandbox-ctl secret-run <app_name> [--helper] -- <cmd> [args...]",
+            file=sys.stderr,
+        )
+        return 1
+    for tok in args[:sep_idx]:
+        if tok == "--helper":
+            is_helper = True
+        else:
+            filtered.append(tok)
+    app_name = filtered[0]
+    cmd = args[sep_idx + 1 :]
+    cfg = load_config(app_name)
+    secrets_map = (
+        merge_env({}, cfg.isolated_helper.secrets)
+        if is_helper
+        else merge_env(cfg.secrets, cfg.service.secrets)
+    )
+    try:
+        resolved = SecretResolver().resolve_map(secrets_map)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    env = dict(os.environ)
+    env.update(resolved)
+    os.execvpe(cmd[0], cmd, env)
+    return 0
+
+
+def cmd_selftest(app_name: str) -> int:
+    """Run automated sanity checks across config, systemd unit, and both engines."""
+    cfg = load_config(app_name)
+    profile = build_effective_profile(cfg)
+    print(f"=== selftest: {cfg.name} (config={cfg.config_path}) ===")
+    probe = 'echo "PWD=$PWD HOME=$HOME SANDBOX=$SANDBOX ENGINE=$SANDBOX_ENGINE"'
+    rc = 0
+    for eng in ("bwrap", "systemd"):
+        if eng == "systemd" and not is_systemd_running():
+            print("SKIP: systemd user manager not reachable.")
+            continue
+        p = copy.deepcopy(profile)
+        p.engine = eng
+        print(f"--- Testing engine: {eng} ---")
+        res = run_sandbox(cfg, p, ["/bin/bash", "-c", probe])
+        if res != 0:
+            rc = res
+    return rc
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Main CLI entrypoint for central mode, symlink stub mode, and sudo mode."""
+    args = sys.argv if argv is None else argv
+    prog = os.path.basename(args[0])
+
+    if prog in ("sudo", "pkexec"):
+        return cmd_sudo(prog, args[1:])
+
+    if prog not in (LAUNCHER_NAME, "sandbox-launcher"):
+        cfg, wrap_entry = resolve_binary_owner(prog)
+        profile = build_effective_profile(
+            cfg,
+            profile_name=wrap_entry.profile if wrap_entry else None,
+            session_mode="run",
+        )
+        real_bin = resolve_target_binary(prog, profile)
+        if not real_bin:
+            print(f"Error: Real binary for '{prog}' not found.", file=sys.stderr)
+            return 127
+        default_args = wrap_entry.default_args if wrap_entry else []
+        return run_sandbox(cfg, profile, [real_bin, *default_args, *args[1:]])
+
+    if len(args) < 2 or args[1] in ("-h", "--help", "help"):
+        print(
+            "Usage: sandbox-ctl <command> [args...]\n"
+            "Commands: scriptcopy, install, uninstall, destroy, edit, cat, selftest,\n"
+            "          run, hotrun, shell, hotshell, start, stop, restart,\n"
+            "          status, enable, disable, logs, secret, secret-run, system\n"
+            "Common flags on run/hotrun/shell/hotshell:\n"
+            "  --profile <name>                  Apply named profile from YAML\n"
+            "  --gui                             Enable Wayland/X11/audio/GPU/IPC\n"
+            "  --mount <host>:<sandbox>[:ro|rw]  (repeatable)\n"
+            "  --secret KEY=<uri>                (repeatable)\n"
+            "Additional flags on hotrun/hotshell:\n"
+            "  --sudo | --all-access"
+        )
+        return 0
+
+    sub = args[1]
+    rest = args[2:]
+
+    if sub in ("scriptcopy", "install-script", "copy-script"):
+        dst = Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(Path(__file__).resolve(), dst)
+        os.chmod(dst, 0o755)
+        print(f"Copied {LAUNCHER_NAME} to {dst}")
+        return 0
+    if sub == "install":
+        return cmd_install(rest)
+    if sub == "uninstall" and rest:
+        return cmd_uninstall(rest[0])
+    if sub == "destroy" and rest:
+        p_home = Path(host_home()) / ".local" / "sandbox" / rest[0]
+        if p_home.exists():
+            shutil.rmtree(p_home)
+        print(f"Destroyed sandbox home: {p_home}")
+        return 0
+    if sub == "edit" and rest:
+        cfg = load_config(rest[0])
+        editor = os.environ.get("EDITOR", "nano")
+        if cfg.config_path:
+            subprocess.run([editor, str(cfg.config_path)], check=False)
+            write_units_and_desktops(load_config(rest[0]))
+            if is_systemd_running():
+                subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        return 0
+    if sub == "cat" and rest:
+        cfg = load_config(rest[0])
+        if cfg.config_path and cfg.config_path.is_file():
+            print(f"=== {cfg.config_path} ===")
+            print(cfg.config_path.read_text(encoding="utf-8"))
+        svc = systemd_user_dir() / f"{cfg.name}.service"
+        if svc.is_file():
+            print(f"=== {svc} ===")
+            print(svc.read_text(encoding="utf-8"))
+        return 0
+    if sub == "selftest" and rest:
+        return cmd_selftest(rest[0])
+    if sub == "system":
+        return cmd_system(rest)
+    if sub == "secret":
+        return cmd_secret(rest)
+    if sub == "secret-run":
+        return cmd_secret_run(rest)
+    if sub in ("start", "stop", "restart", "status", "enable", "disable") and rest:
+        return subprocess.run(
+            ["systemctl", "--user", sub, f"{rest[0]}.service", *rest[1:]], check=False
+        ).returncode
+    if sub == "logs" and rest:
+        return subprocess.run(
+            ["journalctl", "--user", "-u", f"{rest[0]}.service", "-f", *rest[1:]], check=False
+        ).returncode
+
+    cli_mounts, cli_secrets, flags, cli_profile, pos = _extract_common_flags(rest)
+    if not pos:
+        print(f"Error: '{sub}' requires <sandboxid>.", file=sys.stderr)
+        return 1
+
+    if sub not in ("run", "hotrun", "shell", "hotshell"):
+        print(f"Error: Unknown command '{sub}'.", file=sys.stderr)
+        return 1
+
+    is_hot = sub in ("hotrun", "hotshell")
+    if not is_hot and (flags["sudo"] or flags["all_access"]):
+        print(
+            "Error: --sudo and --all-access are only valid with hotrun/hotshell.", file=sys.stderr
+        )
+        return 1
+
+    sandbox_id = pos[0]
+    tail = pos[1:]
+    cfg = load_config(sandbox_id)
+
+    cap_overrides: dict[str, bool] = {}
+    badge_parts: list[str] = []
+    if is_hot:
+        cap_overrides.update(
+            {
+                "ssh_auth": True,
+                "dbus": True,
+                "systemd": True,
+                "user_podman": True,
+                "keepassxc_browser_socket": True,
+                "kvm": True,
+            }
+        )
+        badge_parts.append("🚨" if flags["all_access"] else "🟣")
+    if flags["gui"]:
+        cap_overrides.update(
+            {
+                "wayland": True,
+                "x11": True,
+                "audio": True,
+                "hardware": True,
+                "ipc_share": True,
+                "xdg_runtime": True,
+                "dbus": True,
+            }
+        )
+        badge_parts.append("🎨")
+    if flags["sudo"]:
+        badge_parts.append("⚡")
+
+    indicator = f"{cfg.name} {''.join(badge_parts)}" if badge_parts else cfg.name
+
+    if sub in ("run", "hotrun"):
+        if not tail:
+            print(
+                f"Usage: sandbox-ctl {sub} [--profile <name>] [--gui] [--mount ...] [--secret ...] <sandboxid> <binary> [args...]",
+                file=sys.stderr,
+            )
+            return 1
+        target_bin = tail[0]
+        bin_args = tail[1:]
+        wrap_entry = match_wrapper_entry(cfg, target_bin)
+        eff_profile = cli_profile or (wrap_entry.profile if wrap_entry else None)
+        profile = build_effective_profile(
+            cfg,
+            profile_name=eff_profile,
+            cap_overrides=cap_overrides,
+            cli_mounts=cli_mounts,
+            cli_secrets=cli_secrets,
+            sandbox_indicator=indicator,
+            all_access=flags["all_access"],
+            sudo_enabled=flags["sudo"],
+            session_mode=sub,
+        )
+        resolved_bin = resolve_target_binary(target_bin, profile) if wrap_entry else target_bin
+        if wrap_entry and not resolved_bin:
+            print(f"Error: Real binary for '{target_bin}' not found.", file=sys.stderr)
+            return 127
+        dargs = wrap_entry.default_args if wrap_entry else []
+        cmd = [resolved_bin or target_bin, *dargs, *bin_args]
+        return run_sandbox(cfg, profile, cmd)
+
+    profile = build_effective_profile(
+        cfg,
+        profile_name=cli_profile,
+        cap_overrides=cap_overrides,
+        cli_mounts=cli_mounts,
+        cli_secrets=cli_secrets,
+        sandbox_indicator=indicator,
+        all_access=flags["all_access"],
+        sudo_enabled=flags["sudo"],
+        session_mode=sub,
+    )
+    shell_bin = os.environ.get("SHELL", "/bin/bash")
+    return run_sandbox(cfg, profile, [shell_bin, "-l", *tail])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

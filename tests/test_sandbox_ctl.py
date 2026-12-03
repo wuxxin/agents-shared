@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Comprehensive unit and integration test suite for Python sandbox-ctl."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+SANDBOX_CTL_PATH = Path(__file__).resolve().parent.parent / "scripts" / "sandbox-ctl"
+
+
+def load_sandbox_ctl() -> ModuleType:
+    """Load the extensionless sandbox-ctl script as a Python module."""
+    loader = importlib.machinery.SourceFileLoader("sandbox_ctl", str(SANDBOX_CTL_PATH))
+    spec = importlib.util.spec_from_loader("sandbox_ctl", loader)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["sandbox_ctl"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sctl = load_sandbox_ctl()
+
+
+@pytest.fixture()
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Isolate HOME, XDG_CONFIG_HOME, and XDG_RUNTIME_DIR into tmp_path."""
+    home = tmp_path / "home"
+    xdg_cfg = home / ".config"
+    xdg_run = tmp_path / "run"
+    home.mkdir()
+    xdg_cfg.mkdir()
+    xdg_run.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_cfg))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_run))
+    monkeypatch.delenv("SANDBOX_SUDO_ENABLED", raising=False)
+    return home
+
+
+def test_merge_env_deletion_and_override() -> None:
+    """Setting a key to None deletes inherited general env/secrets."""
+    base = {"A": "1", "B": "2", "GH_TOKEN": "kpxc://a:b"}
+    override: dict[str, str | None] = {"B": "new", "GH_TOKEN": None, "C": "3"}
+    merged = sctl.merge_env(base, override)
+    assert merged == {"A": "1", "B": "new", "C": "3"}
+
+
+def test_yaml_parse_and_profile_inheritance(isolated_home: Path) -> None:
+    """Verify general -> binary/service inheritance, extendable mounts, and env deletion."""
+    raw = {
+        "schema_version": 1,
+        "name": "mypai",
+        "engine": "bwrap",
+        "private_basepath": "~/agent-private",
+        "general": {
+            "capabilities": {"pid_share": True, "wayland": False, "dbus": False, "systemd": True},
+            "mounts": {"private": ["lifeos"], "extra": ["~/agent-shared:agent-shared"]},
+            "env": {"KEEP": "yes", "DROP_ME": "secret"},
+            "secrets": {
+                "GH_TOKEN": "kpxc://browser/important/github.com:GH_PUBLIC_READONLY",
+                "HF_TOKEN": "kpxc://browser/huggingface.co:HF_TOKEN_READONLY",
+            },
+        },
+        "service": {
+            "enabled": True,
+            "cmd": "/usr/bin/bun",
+            "args": ["run", "pulse.ts"],
+            "mounts": {"extra": ["/data/logs:logs:ro"]},
+            "env": {"DROP_ME": None, "SVC_ONLY": "1"},
+            "secrets": {"HF_TOKEN": None},
+        },
+        "isolated_helper": {
+            "enabled": True,
+            "cmd": "/usr/bin/python3",
+            "args": ["helper.py"],
+            "expose_sockets": [
+                {
+                    "src": "$XDG_RUNTIME_DIR/mypai-helper/helper.sock",
+                    "dst": "$XDG_RUNTIME_DIR/mypai-helper/helper.sock",
+                    "ro": False,
+                }
+            ],
+        },
+        "profiles": {
+            "antigravity-gui": {
+                "capabilities": {"wayland": True, "x11": True, "dbus": True},
+                "mounts": {"extra": ["~/projects:projects"]},
+            }
+        },
+        "wrapper": [
+            "omp",
+            {
+                "antigravity": {
+                    "profile": "antigravity-gui",
+                    "default_args": ["--no-sandbox", "--disable-chromium-sandbox"],
+                }
+            },
+        ],
+    }
+    cfg = sctl.parse_yaml_config(raw, "mypai")
+    # dbus=False forces systemd=False in general
+    assert cfg.capabilities["systemd"] is False
+    assert cfg.capabilities["pid_share"] is True
+
+    # Profile overlay extends mounts and overrides capabilities
+    prof_bin = sctl.build_effective_profile(
+        cfg,
+        profile_name="antigravity-gui",
+        cli_mounts=["/tmp/ad_hoc:ad_hoc:ro"],
+        cli_secrets={"HF_TOKEN": "kpxc://browser/huggingface.co:HF_TOKEN_READWRITE"},
+    )
+    assert prof_bin.capabilities["wayland"] is True
+    assert prof_bin.capabilities["dbus"] is True
+    assert len(prof_bin.mounts.extra) == 3
+    assert prof_bin.secrets["HF_TOKEN"] == "kpxc://browser/huggingface.co:HF_TOKEN_READWRITE"
+    assert len(prof_bin.expose_sockets) == 1
+
+    # Service profile deletes DROP_ME and HF_TOKEN
+    prof_svc = sctl.build_effective_profile(cfg, for_service=True)
+    assert "DROP_ME" not in prof_svc.env
+    assert prof_svc.env["KEEP"] == "yes"
+    assert prof_svc.env["SVC_ONLY"] == "1"
+    assert "HF_TOKEN" not in prof_svc.secrets
+    assert prof_svc.secrets["GH_TOKEN"] == "kpxc://browser/important/github.com:GH_PUBLIC_READONLY"
+
+
+def test_bwrap_and_systemd_builders(isolated_home: Path) -> None:
+    """Verify bwrap and systemd property generation with pid_share, ro mounts, and in-memory secrets."""
+    cfg = sctl.parse_yaml_config(
+        {
+            "name": "mypai",
+            "general": {
+                "capabilities": {
+                    "pid_share": True,
+                    "ipc_share": False,
+                    "hardware": False,
+                    "xdg_runtime": True,
+                },
+                "mounts": {"extra": ["/tmp/ro_src:ro_dst:ro"]},
+                "env": {"FOO": "bar"},
+            },
+        },
+        "mypai",
+    )
+    prof = sctl.build_effective_profile(cfg)
+    secrets = {"GH_TOKEN": "s3cr3t_val"}
+
+    bwrap_args = sctl.build_bwrap_args(prof, str(isolated_home), cfg.private_basepath, secrets)
+    assert "--unshare-all" not in bwrap_args
+    assert "--unshare-ipc" in bwrap_args
+    assert "--unshare-pid" not in bwrap_args
+    assert "--ro-bind" in bwrap_args
+    idx_ro = bwrap_args.index("/tmp/ro_src")
+    assert bwrap_args[idx_ro - 1] == "--ro-bind"
+    assert "--setenv" in bwrap_args
+    assert "s3cr3t_val" in bwrap_args
+    caps_idx = bwrap_args.index("SANDBOX_CAPS")
+    assert bwrap_args[caps_idx + 1].startswith("exec,xdg_runtime,")
+
+    sd_props = sctl.build_systemd_properties(
+        prof, str(isolated_home), cfg.private_basepath, secrets
+    )
+    assert "PrivateDevices=yes" in sd_props
+    assert "PrivateIPC=yes" in sd_props
+    assert f"BindReadOnlyPaths=/tmp/ro_src:{isolated_home}/ro_dst" in sd_props
+    assert "Environment=GH_TOKEN=s3cr3t_val" in sd_props
+    assert any(p.startswith("Environment=SANDBOX_CAPS=exec,xdg_runtime,") for p in sd_props)
+
+    hot_prof = sctl.build_effective_profile(
+        cfg, sudo_enabled=True, all_access=True, session_mode="hotshell"
+    )
+    assert sctl.format_sandbox_caps(hot_prof).startswith("hotshell,sudo,all_access,")
+
+
+def test_units_and_desktops_generation(isolated_home: Path) -> None:
+    """Verify systemd service, isolated_helper auto-start wiring, and multi-GUI .desktop files."""
+    raw = {
+        "name": "mypai",
+        "general": {
+            "secrets": {"GH_TOKEN": "kpxc://browser/important/github.com:GH_PUBLIC_READONLY"}
+        },
+        "service": {
+            "enabled": True,
+            "cmd": "/usr/bin/bun",
+            "args": ["run", "pulse.ts"],
+            "sidecars": [
+                {
+                    "name": "side",
+                    "cmd": "/usr/bin/sleep",
+                    "args": ["5"],
+                    "env": {"GH_TOKEN": None, "X": "1"},
+                }
+            ],
+        },
+        "isolated_helper": {"enabled": True, "cmd": "/usr/bin/python3", "args": ["helper.py"]},
+        "desktop": [
+            {
+                "id": "mypai-antigravity",
+                "name": "Antigravity (mypai)",
+                "exec": "~/.local/bin/antigravity %F",
+            },
+            {
+                "id": "mypai-antigravity-hotshell",
+                "name": "Antigravity HotShell (mypai)",
+                "exec": "~/.local/bin/sandbox-ctl hotshell --gui mypai",
+                "terminal": True,
+            },
+        ],
+    }
+    cfg = sctl.parse_yaml_config(raw, "mypai")
+    sctl.write_units_and_desktops(cfg)
+
+    svc_text = (isolated_home / ".config" / "systemd" / "user" / "mypai.service").read_text(
+        encoding="utf-8"
+    )
+    hlp_text = (isolated_home / ".config" / "systemd" / "user" / "mypai-helper.service").read_text(
+        encoding="utf-8"
+    )
+    assert "Wants=mypai-helper.service" in svc_text
+    assert "After=mypai-helper.service" in svc_text
+    assert "secret-run mypai --" in svc_text
+    assert "s3cr3t" not in svc_text
+    assert "-u GH_TOKEN" in svc_text
+    assert "PartOf=mypai.service" in hlp_text
+    assert "Before=mypai.service" in hlp_text
+
+    desk1 = (
+        isolated_home / ".local" / "share" / "applications" / "mypai-antigravity.desktop"
+    ).read_text(encoding="utf-8")
+    desk2 = (
+        isolated_home / ".local" / "share" / "applications" / "mypai-antigravity-hotshell.desktop"
+    ).read_text(encoding="utf-8")
+    assert "Antigravity (mypai)" in desk1
+    assert "Terminal=true" in desk2
+    assert "hotshell --gui mypai" in desk2
+
+
+def test_secret_resolver_uri_and_kpxc(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify SecretResolver URIs, strict sandbox-ctl-only caller whitelist, and secret install/uninstall/status."""
+    monkeypatch.setenv("UNIT_TEST_SECRET", "alpha123")
+    sock = isolated_home / "kpxc.sock"
+    sock.touch()
+    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "git-credential-keepassxc"
+
+    resolver = sctl.SecretResolver(kpxc_socket=str(sock), kpxc_config=str(cfg_file))
+    assert resolver.resolve("env://UNIT_TEST_SECRET") == "alpha123"
+    assert resolver.resolve("cmd://echo hello-secret") == "hello-secret"
+    assert resolver.normalize_uri("github.com/KPH: ReadOnly") == "kpxc://github.com:ReadOnly"
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "configure" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "--totp" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="password=654321\n", stderr="")
+        payload = {
+            "username": "u",
+            "password": "pw",
+            "string_fields": {"KPH: HF_TOKEN_READONLY": "hf_xyz"},
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setenv("KEEPASSXC_BROWSER_SOCKET_PATH", str(sock))
+    monkeypatch.setattr(sctl, "_is_socket", lambda p: p == str(sock))
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert resolver.resolve("kpxc://browser/huggingface.co:HF_TOKEN_READONLY") == "hf_xyz"
+    assert resolver.resolve("kpxc://browser/huggingface.co:totp") == "654321"
+
+    saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+    caller_paths = {c.get("path") for c in saved["callers"]}
+    assert str(Path(sys.executable).resolve()) in caller_paths
+    assert "/usr/bin/bash" not in caller_paths
+    assert "/usr/bin/git" not in caller_paths
+
+    assert sctl.cmd_secret(["install", "--group", "Automation"]) == 0
+    assert sctl.cmd_secret(["status"]) == 0
+    assert "Config: INSTALLED" in capsys.readouterr().out
+    assert sctl.cmd_secret(["uninstall"]) == 0
+    assert not cfg_file.exists()
+
+
+def test_secret_resolver_locked_keystore_prompts_and_aborts(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify locked KeePassXC triggers --unlock retry when interactive and raises KeystoreLockedError if still locked."""
+    sock = isolated_home / "kpxc.sock"
+    sock.touch()
+    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "git-credential-keepassxc"
+    resolver = sctl.SecretResolver(kpxc_socket=str(sock), kpxc_config=str(cfg_file))
+
+    calls: list[list[str]] = []
+
+    def locked_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Database not opened")
+
+    monkeypatch.setattr(sctl, "_is_socket", lambda p: p == str(sock))
+    monkeypatch.setattr(subprocess, "run", locked_run)
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("SANDBOX_SECRET_NO_UNLOCK", raising=False)
+
+    with pytest.raises(sctl.KeystoreLockedError, match="locked"):
+        resolver.resolve("kpxc://browser/huggingface.co:HF_TOKEN_READONLY")
+
+    assert any("--unlock" in c for c in calls)
+    assert "Warning: KeePassXC database is locked" in capsys.readouterr().err
+
+
+def test_sudo_fail_closed_and_safe_polkit_rule(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify cmd_sudo fails closed, Polkit rule has no cache bypass, and status falls back to sudo test -f."""
+    assert sctl.cmd_sudo("sudo", ["id"]) == 1
+    rule = sctl.render_polkit_sudo_rule()
+    assert "sandbox_sudo_cache" not in rule
+    assert "polkit.Result.AUTH_ADMIN" in rule
+
+    monkeypatch.setattr(sctl.Path, "is_file", lambda self: False)
+    monkeypatch.setattr(sctl.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        sctl.shutil, "which", lambda name: "/usr/bin/sudo" if name == "sudo" else None
+    )
+    monkeypatch.setattr(
+        sctl.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0),
+    )
+    assert sctl.cmd_system(["sandbox-sudo.rules", "status"]) == 0
+    assert "Status: INSTALLED" in capsys.readouterr().out
+
+
+def test_install_uninstall_and_wrapper_dispatch(
+    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify install creates profile-aware wrappers, run/hotrun match wrappers, and run rejects --sudo."""
+    src_dir = tmp_path / "repo"
+    src_dir.mkdir()
+    yml = src_dir / "mypai.yml"
+    yml.write_text(
+        sctl._yaml_dump(
+            {
+                "schema_version": 1,
+                "name": "mypai",
+                "engine": "bwrap",
+                "profiles": {"gui": {"capabilities": {"wayland": True, "x11": True}}},
+                "wrapper": [
+                    "omp",
+                    {"antigravity": {"profile": "gui", "default_args": ["--no-sandbox"]}},
+                ],
+                "desktop": [{"id": "mypai-test", "name": "Test", "exec": "~/.local/bin/omp"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sctl, "is_systemd_running", lambda: False)
+    assert sctl.cmd_install(["mypai", "--no-git-config", "--new-config-from", str(src_dir)]) == 0
+
+    bin_dir = isolated_home / ".local" / "bin"
+    assert (bin_dir / "omp").is_file() and not (bin_dir / "omp").is_symlink()
+    assert (bin_dir / "antigravity").is_file() and not (bin_dir / "antigravity").is_symlink()
+    omp_wrapper = (bin_dir / "omp").read_text(encoding="utf-8")
+    agy_wrapper = (bin_dir / "antigravity").read_text(encoding="utf-8")
+    assert 'run mypai omp "$@"' in omp_wrapper
+    assert 'run --profile gui mypai antigravity "$@"' in agy_wrapper
+    assert (isolated_home / ".local" / "share" / "applications" / "mypai-test.desktop").is_file()
+
+    # run/shell reject --sudo and --all-access
+    assert sctl.main(["sandbox-ctl", "run", "--sudo", "mypai", "ls"]) == 1
+    assert sctl.main(["sandbox-ctl", "shell", "--all-access", "mypai"]) == 1
+
+    # hotrun matches wrapper entry and passes default_args + profile
+    captured: dict[str, Any] = {}
+
+    def fake_run_sandbox(cfg: Any, profile: Any, cmd: list[str], **kwargs: Any) -> int:
+        captured["caps"] = sctl.format_sandbox_caps(profile)
+        captured["cmd"] = cmd
+        return 0
+
+    monkeypatch.setattr(sctl, "run_sandbox", fake_run_sandbox)
+    monkeypatch.setattr(sctl, "find_real_binary", lambda name: f"/opt/{name}")
+    assert sctl.main(["sandbox-ctl", "hotrun", "--sudo", "mypai", "antigravity", "--help"]) == 0
+    assert captured["cmd"] == ["/opt/antigravity", "--no-sandbox", "--help"]
+    assert captured["caps"].startswith("hotrun,sudo,")
+    assert "wayland" in captured["caps"]
+
+    assert sctl.cmd_uninstall("mypai") == 0
+    assert not (bin_dir / "omp").exists()
+    assert not (bin_dir / "antigravity").exists()
+    assert not (isolated_home / ".local" / "share" / "applications" / "mypai-test.desktop").exists()
