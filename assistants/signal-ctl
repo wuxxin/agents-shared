@@ -555,13 +555,42 @@ cmd_relink() {
         exit 1
     fi
     local device_name="$1"
+    local _render_qr
+    _render_qr() {
+        local uri=""
+        if IFS= read -r uri; then
+            uri="${uri%$'\r'}"
+            printf '\n%s\n\n' "$uri"
+            if command -v qrencode &>/dev/null; then
+                printf '%s' "$uri" | qrencode -t ANSIUTF8
+            fi
+        fi
+        cat
+    }
+
     if ! is_systemd_running; then
         echo "Systemd is not running. Running relink directly..."
         setup_fallback_environment
-        signal-cli link --name "$device_name" | tee >(head -n 1 | tr -d '\r' | qrencode -t ANSIUTF8 >&2)
+        signal-cli link --name "$device_name" | _render_qr
         return
     fi
-    _transient_run signal-cli link --name "$device_name" | tee >(head -n 1 | tr -d '\r' | qrencode -t ANSIUTF8 >&2)
+
+    # Use --pipe (not --pty) so signal-cli emits only the raw sgnl:// URI without TTY control codes.
+    local opts=(
+        --user
+        --pipe
+        --wait
+        --collect
+        --quiet
+        -p "Type=exec"
+    )
+    while IFS= read -r opt; do
+        if [ -n "$opt" ]; then
+            opts+=(-p "$opt")
+        fi
+    done < <(get_shared_options transient)
+
+    systemd-run "${opts[@]}" -- signal-cli link --name "$device_name" | _render_qr
 }
 
 cmd_test() {

@@ -1552,19 +1552,33 @@ def run_sandbox(
     return subprocess.run(["bwrap", *bwrap_args, "--", *cmd], check=False).returncode
 
 
+def render_secrets_unit(cfg: SandboxConfig) -> str:
+    """Render ~/.config/systemd/user/<name>-secrets.service (host oneshot KeePassXC loader)."""
+    launcher_bin = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
+    exec_start = shlex.join([launcher_bin, "secret-export", cfg.name])
+    return (
+        f"[Unit]\n"
+        f"Description=Host KeePassXC Secrets Loader - {cfg.name}\n"
+        f"Before={cfg.name}.service\n\n"
+        f"[Service]\n"
+        f"Type=oneshot\n"
+        f"ExecStart={exec_start}\n"
+        f"StandardOutput=journal\n"
+        f"StandardError=journal\n"
+        f"SyslogIdentifier={cfg.name}-secrets\n"
+    )
+
+
 def render_service_unit(cfg: SandboxConfig) -> str:
-    """Render ~/.config/systemd/user/<name>.service with optional isolated_helper dependency."""
+    """Render ~/.config/systemd/user/<name>.service with optional secrets & isolated_helper."""
     profile = build_effective_profile(cfg, for_service=True)
     workdir = resolve_path(cfg.service.workdir or profile.work_dir, profile.env)
     props = build_systemd_properties(profile, workdir, cfg.private_basepath)
 
-    launcher_bin = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
     main_parts = [
         resolve_path(cfg.service.cmd, profile.env),
         *[resolve_path(a, profile.env) for a in cfg.service.args],
     ]
-    if profile.secrets:
-        main_parts = [launcher_bin, "secret-run", cfg.name, "--", *main_parts]
 
     if cfg.service.sidecars:
         snippets: list[str] = []
@@ -1589,9 +1603,15 @@ def render_service_unit(cfg: SandboxConfig) -> str:
     else:
         exec_start = shlex.join(main_parts)
 
-    helper_lines = ""
+    extra_unit_lines = ""
+    secrets_env_line = ""
+    if profile.secrets:
+        extra_unit_lines += (
+            f"Requires={cfg.name}-secrets.service\nAfter={cfg.name}-secrets.service\n"
+        )
+        secrets_env_line = f"EnvironmentFile=%t/sandbox-ctl/{cfg.name}.env\n"
     if cfg.isolated_helper.enabled and cfg.isolated_helper.cmd:
-        helper_lines = f"Wants={cfg.name}-helper.service\nAfter={cfg.name}-helper.service\n"
+        extra_unit_lines += f"Wants={cfg.name}-helper.service\nAfter={cfg.name}-helper.service\n"
 
     props_block = "\n".join(props)
     return (
@@ -1599,12 +1619,13 @@ def render_service_unit(cfg: SandboxConfig) -> str:
         f"Description=Sandbox Service - {cfg.name}\n"
         f"After=network-online.target\n"
         f"Wants=network-online.target\n"
-        f"{helper_lines}"
+        f"{extra_unit_lines}"
         f"StartLimitIntervalSec=40\n"
         f"StartLimitBurst=4\n\n"
         f"[Service]\n"
         f"Type=simple\n"
         f"{props_block}\n"
+        f"{secrets_env_line}"
         f"ExecStart={exec_start}\n"
         f"Restart=always\n"
         f"RestartSec=60\n"
@@ -1677,11 +1698,18 @@ def render_desktop_entry(entry: DesktopEntryConfig) -> str:
 
 
 def write_units_and_desktops(cfg: SandboxConfig) -> None:
-    """Write systemd service/helper units and GUI desktop entries."""
+    """Write systemd service/secrets/helper units and GUI desktop entries."""
     u_dir = systemd_user_dir()
     u_dir.mkdir(parents=True, exist_ok=True)
     svc_file = u_dir / f"{cfg.name}.service"
     svc_file.write_text(render_service_unit(cfg), encoding="utf-8")
+
+    profile = build_effective_profile(cfg, for_service=True)
+    sec_file = u_dir / f"{cfg.name}-secrets.service"
+    if profile.secrets:
+        sec_file.write_text(render_secrets_unit(cfg), encoding="utf-8")
+    elif sec_file.exists():
+        sec_file.unlink()
 
     hlp_file = u_dir / f"{cfg.name}-helper.service"
     if cfg.isolated_helper.enabled and cfg.isolated_helper.cmd:
@@ -1904,10 +1932,21 @@ def cmd_uninstall(app_name: str) -> int:
         ):
             wrapper.unlink()
 
-    for unit in (f"{cfg.name}.service", f"{cfg.name}-helper.service"):
+    for unit in (
+        f"{cfg.name}.service",
+        f"{cfg.name}-secrets.service",
+        f"{cfg.name}-helper.service",
+    ):
         p = systemd_user_dir() / unit
         if p.exists():
             p.unlink()
+    runtime_env = (
+        Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}")
+        / "sandbox-ctl"
+        / f"{cfg.name}.env"
+    )
+    if runtime_env.exists():
+        runtime_env.unlink()
 
     app_dir = Path(host_home()) / ".local" / "share" / "applications"
     for entry in cfg.desktop:
@@ -2220,6 +2259,43 @@ def cmd_secret_run(args: list[str]) -> int:
     return 0
 
 
+def _systemd_env_quote(value: str) -> str:
+    """Quote a value safely for systemd EnvironmentFile=."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return f'"{escaped}"'
+
+
+def cmd_secret_export(app_name: str) -> int:
+    """Resolve service secrets on the host into 0600 RAM-only $XDG_RUNTIME_DIR/sandbox-ctl/<name>.env."""
+    cfg = load_config(app_name)
+    secrets_map = merge_env(cfg.secrets, cfg.service.secrets)
+    try:
+        resolved = SecretResolver().resolve_map(secrets_map)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    runtime_dir = (
+        Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}") / "sandbox-ctl"
+    )
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(runtime_dir, 0o700)
+
+    target = runtime_dir / f"{cfg.name}.env"
+    tmp_target = runtime_dir / f".{cfg.name}.env.{os.getpid()}.tmp"
+    lines = [f"{k}={_systemd_env_quote(v)}\n" for k, v in sorted(resolved.items())]
+    fd = os.open(tmp_target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        os.replace(tmp_target, target)
+    except Exception:
+        if tmp_target.exists():
+            tmp_target.unlink()
+        raise
+    return 0
+
+
 def cmd_selftest(app_name: str) -> int:
     """Run automated sanity checks across config, systemd unit, and both engines."""
     cfg = load_config(app_name)
@@ -2325,6 +2401,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_secret(rest)
     if sub == "secret-run":
         return cmd_secret_run(rest)
+    if sub == "secret-export" and rest:
+        return cmd_secret_export(rest[0])
     if sub in ("start", "stop", "restart", "status", "enable", "disable") and rest:
         return subprocess.run(
             ["systemctl", "--user", sub, f"{rest[0]}.service", *rest[1:]], check=False

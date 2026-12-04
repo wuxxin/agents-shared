@@ -223,12 +223,19 @@ def test_units_and_desktops_generation(isolated_home: Path) -> None:
     svc_text = (isolated_home / ".config" / "systemd" / "user" / "mypai.service").read_text(
         encoding="utf-8"
     )
+    sec_text = (isolated_home / ".config" / "systemd" / "user" / "mypai-secrets.service").read_text(
+        encoding="utf-8"
+    )
     hlp_text = (isolated_home / ".config" / "systemd" / "user" / "mypai-helper.service").read_text(
         encoding="utf-8"
     )
     assert "Wants=mypai-helper.service" in svc_text
     assert "After=mypai-helper.service" in svc_text
-    assert "secret-run mypai --" in svc_text
+    assert "Requires=mypai-secrets.service" in svc_text
+    assert "After=mypai-secrets.service" in svc_text
+    assert "EnvironmentFile=%t/sandbox-ctl/mypai.env" in svc_text
+    assert "Type=oneshot" in sec_text
+    assert "secret-export mypai" in sec_text
     assert "s3cr3t" not in svc_text
     assert "-u GH_TOKEN" in svc_text
     assert "PartOf=mypai.service" in hlp_text
