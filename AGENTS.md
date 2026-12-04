@@ -3,6 +3,10 @@
 ## Repository Structure
 
 - `README.md` — Agent/script instructions, default ports, and isolation requirements (included as `docs/index.md`).
+- `assistants/` — Lifecycle control scripts (`*-ctl`, `local-*.sh`) for agents, local inference services, and integrations.
+- `scripts/` — Sandboxing, model downloaders, local router, token counting, and speed simulation tools.
+- `benchmarks/` — Local inference and Strata benchmark scripts (`run-local-benchmark.py`, `benchmark-helper.py`, `strata-*.{sh,py}`), comparative reports (`local-benchmark.{md,json}`), and run archives (`results/`).
+- `skills/` - Skills for Assistents to deploy
 - `docs/` — MkDocs documentation site (`make docs` / `make docs-serve`):
   - `docs/inference/` — Local inference service documentation (chat, embedding, STT, TTS, rerank, image, memory, router)
   - `docs/assistants/` — Assistant control guides (Hermes, LibreFang, NanoBot, NanoClaw, PicoClaw, IronClaw, ZeroClaw)
@@ -11,10 +15,6 @@
   - `docs/benchmarks/` — MkDocs wrappers including `benchmarks/*.md`
   - `docs/research/` — Development activity reports, LLM adapter research, Strata notes, and `papers/` PDFs
   - `docs/assets/` — Documentation images and screenshots
-- `assistants/` — Lifecycle control scripts (`*-ctl`, `local-*.sh`) for agents, local inference services, and integrations.
-- `scripts/` — Sandboxing, model downloaders, local router, token counting, and speed simulation tools.
-- `benchmarks/` — Local inference and Strata benchmark scripts (`run-local-benchmark.py`, `benchmark-helper.py`, `strata-*.{sh,py}`), comparative reports (`local-benchmark.{md,json}`), and run archives (`results/`).
-- `skills/` - Skills for Assistents to deploy
 - `scratch/` — Safe workspace for temp files, source checkouts (`scratch/*-sources`), and testing.
 
 ## Code Style & Commands
