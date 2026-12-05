@@ -52,7 +52,6 @@ nav:
       - Overview: tools/index.md
       - sandbox-ctl: tools/sandbox-ctl.md
       - Antigravity Launcher: tools/antigravity-launcher.md
-      - KeePassXC Secret Helper: tools/kpxc-secret.md
   - Benchmarks:
       - Overview: benchmarks/index.md
       - Local Benchmark Runner: benchmarks/run-local-benchmark.md

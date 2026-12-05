@@ -4,7 +4,6 @@
 - **`scripts/download-helper.py`**: Python helper utility supporting model MTP tensor merging (`merge-mtp`) and agent skills context generation (`benchmark-context`).
 - **[`sandbox-ctl`](sandbox-ctl.md)**: A flexible, generalized wrapper for running any command-line or graphical binary inside a hardened Bubblewrap sandbox with X11/Wayland support, Pipewire/PulseAudio sound, and SSH agent forwarding.
 - **[`antigravity-launcher.sh`](antigravity-launcher.md)**: A customized Bubblewrap sandbox wrapper specifically configured for running the Antigravity IDE (and other Electron applications) securely.
-- **[`kpxc-secret`](kpxc-secret.md)**: KeePassXC secret helper utility.
 - **`scripts/strata-launcher.py`**: runtime half of the strata service — `assistants/local-chat-strata.sh install` copies it next to the unit as `~/.config/systemd/user/local-chat-strata-launcher.py`. Supervises the engine (start, readiness, idle unload, SIGUSR1/2 save-restore, CLEAR_CACHE); it builds no argv and reads no knobs, because `generate_config_json()` owns both.
 - **[`local-router.py`](../inference/router.md)**: Combined local inference router application serving unified OpenAI-compatible routes, token tracking, estimated cost metrics, and Prometheus scrapable endpoints.
 - **[Benchmarks](../benchmarks/index.md)**: Local inference and Strata benchmark scripts, reports, and results.

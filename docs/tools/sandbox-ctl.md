@@ -469,22 +469,28 @@ Sourcing this file automatically loads and exports variables into the sandbox en
   - In standard execution modes, enable by setting `DISABLE_KEEPASSXC_BROWSER_SOCKET="false"` in `~/.config/systemd/user/<app_name>.env`.
   - When mounted, `sandbox-ctl` automatically exports `KEEPASSXC_BROWSER_SOCKET_PATH` inside the container.
 
-### 2. Secret Retrieval Helper (`kpxc-secret`)
-The standalone companion script `scripts/kpxc-secret` provides client communication with the KeePassXC browser socket:
+### 2. Native Secret Management (`sandbox-ctl secret`)
+`sandbox-ctl secret` manages KeePassXC pairing, lookups, and storing entries directly over the host KeePassXC browser socket (replacing the retired standalone `kpxc-secret` helper):
 
 ```bash
-# Get entry password
-scripts/kpxc-secret get "kpxc://api.openai.com"
+# Pair dedicated sandbox-ctl KeePassXC config
+sandbox-ctl secret install --group mypai
 
-# Target specific nested groups and custom fields
-scripts/kpxc-secret get "kpxc://browser/important/github.com:test"
+# Add/update an entry (with random secret generation)
+sandbox-ctl secret add "kpxc://mypai/mypai@dagu.localhost" --generate
 
-# Inspect group hierarchy
-scripts/kpxc-secret ls
+# Get entry password or custom KPH: attribute
+sandbox-ctl secret get "kpxc://mypai/mypai@dagu.localhost"
+sandbox-ctl secret get "kpxc://browser/important/github.com:test"
+
+# Inspect group hierarchy, export to shell, or run a command with in-memory secrets
+sandbox-ctl secret groups
+eval "$(sandbox-ctl secret export TOKEN="kpxc://mypai/mypai@dagu.localhost")"
+sandbox-ctl secret run --secret TOKEN="kpxc://mypai/mypai@dagu.localhost" -- env
 ```
 
-#### URI Scheme Specification: `kpxc://[<group>/]<target>[:<field>]`
-- **Target**: URL, host, or entry title (e.g. `github.com`, `https://api.openai.com`).
+#### URI Scheme Specification: `kpxc://[<group>/][<user>@]<target>[:<field>]`
+- **Target**: URL, host, or entry title (e.g. `github.com`, `mypai@dagu.localhost`, `https://api.openai.com`).
 - **Hierarchical Groups**: Supports nested paths (e.g. `kpxc://browser/important/github.com:test`). The parser automatically resolves the leaf group (`important`) and target identifier (`github.com`).
 - **Fields**:
   - `password` (default if omitted)
@@ -504,7 +510,7 @@ KeePassXC's browser integration enforces security restrictions to prevent malici
      - Field Name: `KPH: test` (or `KPH: api_key`)
      - Field Value: `<secret-value>`
    - Attributes without `KPH: ` are withheld by KeePassXC and will return `Field not found`.
-   - `kpxc-secret` normalizes field lookups so both `:test` and `:KPH: test` successfully match `KPH: test`.
+   - `sandbox-ctl secret` normalizes field lookups so both `:test` and `:KPH: test` successfully match `KPH: test`.
 3. **Desktop Notifications**:
    - KeePassXC emits a desktop notification (or authorization dialog if configured) whenever an external client queries credentials via the socket.
 

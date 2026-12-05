@@ -43,7 +43,9 @@ The repository includes **`sandbox-ctl`** (`scripts/sandbox-ctl`), a generalized
 - **Desktop GUI Root Privilege Escalation (`sudo` & `pkexec`)**:
   - Container `sudo` and `pkexec` communicate with host PID 1 via the System D-Bus socket (`/run/dbus/system_bus_socket`), triggering the native GNOME Shell modal password dialog on the desktop. Zero setuid binaries needed inside the container.
   - **Infinite Wait Timeout**: Sets `SYSTEMD_BUS_TIMEOUT="infinity"`, keeping the desktop dialog open until approved or cancelled (matching `pamac`).
-  - **In-Memory Sliding-Window Cache**: Managed via `sandbox-ctl system sandbox-sudo.rules install`. Authenticates once via the desktop dialog and caches authorization in `polkitd` RAM for 5 minutes, automatically resetting the timer on every subsequent command with zero disk I/O.
+  - **Strict Per-Command Polkit Auth**: Managed via `sandbox-ctl system sandbox-sudo.rules install` using clean `AUTH_ADMIN` prompts (no pre-armed JS cache).
+- **Native KeePassXC Secret Management (`sandbox-ctl secret`)**:
+  - `sandbox-ctl secret <install|status|get|add|set|groups|ls|export|run>`: Manages KeePassXC browser-socket pairing, lookups, and entry creation directly; generates host `*-secrets.service` oneshot units that inject secrets into RAM-only `0600` `%t/sandbox-ctl/<app>.env` files.
 - **System Configuration Manager**:
   - `sandbox-ctl system sandbox-sudo.rules <install|status|cat|uninstall>`: Automated management of host Polkit rules.
 

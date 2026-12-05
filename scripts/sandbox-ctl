@@ -10,11 +10,14 @@ in-memory KeePassXC secret injection via git-credential-keepassxc.
 
 from __future__ import annotations
 
+import argparse
 import copy
+import getpass
 import glob
 import json
 import os
 import re
+import secrets as _secrets
 import shlex
 import shutil
 import stat
@@ -784,6 +787,85 @@ class SecretResolver:
                 f"KeePassXC database is locked while resolving '{target}'. Unlock KeePassXC and retry. ({err_msg})"
             )
         return res
+
+    @classmethod
+    def parse_kpxc_spec(cls, uri: str) -> tuple[str, str, str, str]:
+        """Parse a kpxc:// URI or shorthand into (group, username, host, field).
+
+        Examples:
+            kpxc://mypai/mypai@dagu.localhost       -> ("mypai", "mypai", "dagu.localhost", "password")
+            kpxc://mypai/dagu.localhost             -> ("mypai", "", "dagu.localhost", "password")
+            kpxc://browser/important/github.com:GH  -> ("important", "", "github.com", "GH")
+            mypai/mypai@dagu.localhost              -> ("mypai", "mypai", "dagu.localhost", "password")
+        """
+        norm = cls.normalize_uri(uri)
+        if not norm.startswith("kpxc://"):
+            raise RuntimeError(f"Expected a kpxc:// URI, got '{uri}'")
+        spec = norm[len("kpxc://") :]
+
+        field_name = "password"
+        match = re.match(r"^(.*):([^/:]+)$", spec)
+        if match:
+            spec, field_name = match.group(1), match.group(2)
+
+        group = ""
+        url_match = re.match(r"^(.*)/(https?://.+)$", spec)
+        if url_match:
+            group = url_match.group(1).rsplit("/", 1)[-1]
+            target = url_match.group(2)
+        elif spec.startswith(("http://", "https://")):
+            target = spec
+        elif "/" in spec:
+            group_path, target = spec.rsplit("/", 1)
+            group = group_path.rsplit("/", 1)[-1]
+        else:
+            target = spec
+
+        target = target.strip()
+        if not target:
+            raise RuntimeError(f"Missing target in KeePassXC URI: '{uri}'")
+
+        username = ""
+        host = re.sub(r"^https?://", "", target)
+        if "@" in host and "://" not in target:
+            username, host = host.split("@", 1)
+        return group.strip(), username.strip(), host.strip(), field_name.strip()
+
+    def store_kpxc(
+        self,
+        uri: str,
+        secret: str,
+        *,
+        group_override: str = "",
+        user_override: str = "",
+    ) -> tuple[str, str, str]:
+        """Store or update a KeePassXC entry via git-credential-keepassxc store."""
+        group, parsed_user, host, field_name = self.parse_kpxc_spec(uri)
+        if field_name != "password":
+            raise RuntimeError(
+                f"Cannot store custom field ':{field_name}' via git-credential-keepassxc store; "
+                "store uses standard username/password entries."
+            )
+        final_group = group_override.strip() or group
+        final_user = user_override.strip() or parsed_user or "mypai"
+        if not host:
+            raise RuntimeError(f"Missing host in KeePassXC target '{uri}'")
+
+        sock = self.find_socket()
+        cfg_file = self.find_config()
+        self.ensure_caller_whitelisted(cfg_file)
+
+        cred_input = f"protocol=https\nhost={host}\nusername={final_user}\npassword={secret}\n\n"
+        base_args = ["git-credential-keepassxc", "-c", str(cfg_file), "-s", sock]
+        sub_args = ["store"]
+        if final_group:
+            sub_args.extend(["--group", final_group, "--create-in", final_group])
+
+        res = self._run_kpxc(base_args, sub_args, cred_input, host)
+        if res.returncode != 0:
+            err = res.stderr.strip() or res.stdout.strip()
+            raise RuntimeError(f"Failed to store '{host}' in KeePassXC: {err}")
+        return final_group, final_user, host
 
     def _resolve_kpxc(self, spec: str) -> str:
         field_name = "password"
@@ -2154,10 +2236,10 @@ def _extract_common_flags(
 
 
 def cmd_secret(args: list[str]) -> int:
-    """Manage dedicated KeePassXC config & secret lookups (install/sync, uninstall/unsync, status, get)."""
+    """Manage dedicated KeePassXC config & secrets (install/sync, uninstall/unsync, status, get, add/set, groups/ls, export, run)."""
     if not args:
         print(
-            "Usage: sandbox-ctl secret <install|sync|uninstall|unsync|status|get> [args...]",
+            "Usage: sandbox-ctl secret <install|sync|uninstall|unsync|status|get|add|set|groups|ls|export|run> [args...]",
             file=sys.stderr,
         )
         return 1
@@ -2172,6 +2254,105 @@ def cmd_secret(args: list[str]) -> int:
             print("Usage: sandbox-ctl secret get <URI>", file=sys.stderr)
             return 1
         sys.stdout.write(resolver.resolve(rest[0]))
+        return 0
+
+    if action in ("add", "set"):
+        ap = argparse.ArgumentParser(prog=f"sandbox-ctl secret {action}")
+        ap.add_argument(
+            "target",
+            help="Entry URI or host (e.g. kpxc://mypai/mypai@dagu.localhost or dagu.localhost)",
+        )
+        ap.add_argument("-g", "--group", default="", help="Override KeePassXC group name")
+        ap.add_argument("-u", "--user", default="", help="Override username (default: parsed or 'mypai')")
+        ap.add_argument("--secret", default=None, help="Secret value (otherwise prompt or stdin)")
+        ap.add_argument(
+            "--generate",
+            nargs="?",
+            const=32,
+            type=int,
+            default=None,
+            metavar="BYTES",
+            help="Generate a random hex secret (default: 32 bytes = 64 hex chars)",
+        )
+        ns = ap.parse_args(rest)
+
+        if ns.generate is not None:
+            secret_val = _secrets.token_hex(ns.generate)
+        elif ns.secret is not None:
+            secret_val = ns.secret
+        elif sys.stdin.isatty():
+            secret_val = getpass.getpass(f"Secret value for '{ns.target}': ")
+        else:
+            secret_val = sys.stdin.read().rstrip("\r\n")
+
+        if not secret_val:
+            print("Error: Secret value cannot be empty.", file=sys.stderr)
+            return 1
+
+        group, username, host = resolver.store_kpxc(
+            ns.target,
+            secret_val,
+            group_override=ns.group,
+            user_override=ns.user,
+        )
+        prefix = f"kpxc://{group}/" if group else "kpxc://"
+        print("Stored entry in KeePassXC:")
+        print(f"  group        : {group or '(default)'}")
+        print(f"  username     : {username}")
+        print(f"  host         : {host}")
+        print(f"  password URI : {prefix}{username}@{host}")
+        return 0
+
+    if action in ("groups", "ls"):
+        sock = resolver.find_socket()
+        cfg_use = resolver.find_config()
+        resolver.ensure_caller_whitelisted(cfg_use)
+        cmd = ["git-credential-keepassxc", "-c", str(cfg_use), "-s", sock, "groups"]
+        if "--raw" in rest:
+            cmd.append("--raw")
+        return subprocess.run(cmd, check=False).returncode
+
+    if action == "export":
+        if not rest:
+            print("Usage: sandbox-ctl secret export KEY=URI [KEY=URI ...]", file=sys.stderr)
+            return 1
+        for pair in rest:
+            if "=" not in pair:
+                print(f"Error: Invalid KEY=URI pair '{pair}'.", file=sys.stderr)
+                return 1
+            key, uri = pair.split("=", 1)
+            val = resolver.resolve(uri)
+            print(f"export {key}={shlex.quote(val)}")
+        return 0
+
+    if action == "run":
+        secret_pairs: list[str] = []
+        cmd_tokens: list[str] = []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--":
+                cmd_tokens = rest[i + 1 :]
+                break
+            if rest[i] == "--secret" and i + 1 < len(rest):
+                secret_pairs.append(rest[i + 1])
+                i += 2
+            else:
+                cmd_tokens = rest[i:]
+                break
+        if not cmd_tokens:
+            print(
+                "Usage: sandbox-ctl secret run --secret KEY=URI [...] -- <cmd> [args...]",
+                file=sys.stderr,
+            )
+            return 1
+        env = dict(os.environ)
+        for pair in secret_pairs:
+            if "=" not in pair:
+                print(f"Error: Invalid --secret KEY=URI '{pair}'.", file=sys.stderr)
+                return 1
+            key, uri = pair.split("=", 1)
+            env[key] = resolver.resolve(uri)
+        os.execvpe(cmd_tokens[0], cmd_tokens, env)
         return 0
 
     if action in ("install", "sync"):

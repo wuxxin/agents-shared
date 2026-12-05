@@ -426,3 +426,71 @@ def test_install_uninstall_and_wrapper_dispatch(
     assert not (bin_dir / "omp").exists()
     assert not (bin_dir / "antigravity").exists()
     assert not (isolated_home / ".local" / "share" / "applications" / "mypai-test.desktop").exists()
+
+
+def test_secret_parse_kpxc_spec_and_store_kpxc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert sctl.SecretResolver.parse_kpxc_spec("kpxc://mypai/mypai@dagu.localhost") == (
+        "mypai",
+        "mypai",
+        "dagu.localhost",
+        "password",
+    )
+    assert sctl.SecretResolver.parse_kpxc_spec("mypai/alice@example.com") == (
+        "mypai",
+        "alice",
+        "example.com",
+        "password",
+    )
+    assert sctl.SecretResolver.parse_kpxc_spec("kpxc://browser/important/github.com:GH") == (
+        "important",
+        "",
+        "github.com",
+        "GH",
+    )
+    assert sctl.SecretResolver.parse_kpxc_spec("https://dagu.localhost") == (
+        "",
+        "",
+        "dagu.localhost",
+        "password",
+    )
+
+    calls: list[tuple[list[str], list[str], str, str]] = []
+    cfg_file = tmp_path / "git-credential-keepassxc"
+
+    def fake_run_kpxc(
+        self: Any,
+        base_args: list[str],
+        sub_args: list[str],
+        cred_input: str,
+        target: str,
+    ) -> Any:
+        calls.append((base_args, sub_args, cred_input, target))
+
+        class _Res:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _Res()
+
+    resolver = sctl.SecretResolver(kpxc_socket="/tmp/fake.sock", kpxc_config=str(cfg_file))
+    monkeypatch.setattr(sctl.SecretResolver, "find_socket", lambda self: "/tmp/fake.sock")
+    monkeypatch.setattr(sctl.SecretResolver, "ensure_caller_whitelisted", lambda self, p: None)
+    monkeypatch.setattr(sctl.SecretResolver, "_run_kpxc", fake_run_kpxc)
+
+    group, user, host = resolver.store_kpxc("kpxc://mypai/mypai@dagu.localhost", "s3cr3t")
+    assert (group, user, host) == ("mypai", "mypai", "dagu.localhost")
+    assert len(calls) == 1
+    _, sub_args, cred_input, target = calls[0]
+    assert sub_args == ["store", "--group", "mypai", "--create-in", "mypai"]
+    assert "host=dagu.localhost\n" in cred_input
+    assert "username=mypai\n" in cred_input
+    assert "password=s3cr3t\n" in cred_input
+    assert target == "dagu.localhost"
+
+    # Reject custom :field on store
+    with pytest.raises(RuntimeError, match="custom field"):
+        resolver.store_kpxc("kpxc://mypai/mypai@dagu.localhost:API_KEY", "s3cr3t")
+

@@ -11,7 +11,7 @@
   - `docs/inference/` — Local inference service documentation (chat, embedding, STT, TTS, rerank, image, memory, router)
   - `docs/assistants/` — Assistant control guides (Hermes, LibreFang, NanoBot, NanoClaw, PicoClaw, IronClaw, ZeroClaw)
   - `docs/integrations/` — Integration service guides (Signal, Syncthing)
-  - `docs/tools/` — Utility & sandboxing guides (`sandbox-ctl`, `antigravity-launcher`, `kpxc-secret`)
+  - `docs/tools/` — Utility & sandboxing guides (`sandbox-ctl`, `antigravity-launcher`)
   - `docs/benchmarks/` — MkDocs wrappers including `benchmarks/*.md`
   - `docs/research/` — Development activity reports, LLM adapter research, Strata notes, and `papers/` PDFs
   - `docs/assets/` — Documentation images and screenshots
