@@ -809,6 +809,9 @@ class SecretResolver:
 
         if "://" in target:
             cred_input = f"url={target}\n"
+        elif "@" in target:
+            user_part, host_part = target.split("@", 1)
+            cred_input = f"protocol=https\nhost={host_part}\nusername={user_part}\n"
         elif "." in target or "localhost" in target:
             cred_input = f"host={target}\nurl=https://{target}\n"
         else:

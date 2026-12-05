@@ -266,16 +266,26 @@ def test_secret_resolver_uri_and_kpxc(
     assert resolver.resolve("cmd://echo hello-secret") == "hello-secret"
     assert resolver.normalize_uri("github.com/KPH: ReadOnly") == "kpxc://github.com:ReadOnly"
 
+    seen_inputs: list[str] = []
+
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "input" in kwargs and isinstance(kwargs["input"], str):
+            seen_inputs.append(kwargs["input"])
         if "configure" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "--totp" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="password=654321\n", stderr="")
-        payload = {
-            "username": "u",
-            "password": "pw",
-            "string_fields": {"KPH: HF_TOKEN_READONLY": "hf_xyz"},
-        }
+        inp = str(kwargs.get("input") or "")
+        if "username=huggingface-readonly" in inp:
+            payload = {"username": "huggingface-readonly", "password": "hf_distinct_value"}
+        elif "username=github-readonly" in inp:
+            payload = {"username": "github-readonly", "password": "github_pat_distinct_value"}
+        else:
+            payload = {
+                "username": "u",
+                "password": "pw",
+                "string_fields": {"KPH: HF_TOKEN_READONLY": "hf_xyz"},
+            }
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
 
     monkeypatch.setenv("KEEPASSXC_BROWSER_SOCKET_PATH", str(sock))
@@ -283,6 +293,17 @@ def test_secret_resolver_uri_and_kpxc(
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert resolver.resolve("kpxc://browser/huggingface.co:HF_TOKEN_READONLY") == "hf_xyz"
     assert resolver.resolve("kpxc://browser/huggingface.co:totp") == "654321"
+    assert (
+        resolver.resolve("kpxc://mypai/github-readonly@harness.local")
+        == "github_pat_distinct_value"
+    )
+    assert (
+        resolver.resolve("kpxc://mypai/huggingface-readonly@harness.local")
+        == "hf_distinct_value"
+    )
+    assert any(
+        "host=harness.local\n" in i and "username=huggingface-readonly\n" in i for i in seen_inputs
+    )
 
     saved = json.loads(cfg_file.read_text(encoding="utf-8"))
     caller_paths = {c.get("path") for c in saved["callers"]}
