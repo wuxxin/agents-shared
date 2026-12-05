@@ -32,10 +32,12 @@ nav:
       - Embedding: inference/embedding.md
       - Reranking: inference/rerank.md
       - Speech-to-Text: inference/speech-to-text.md
-      - Text-to-Speech: inference/text-to-speech.md
-      - Kokoro C++ Notes: research/kokoro-cpp.md
+      - Text-to-Speech:
+          - General: inference/text-to-speech.md
+          - Kokoro C++ Notes: research/kokoro-cpp.md
       - Image Generation: inference/image.md
-      - Memory (Hindsight): inference/memory.md
+  - Memory:
+      - Overview: memory/index.md
   - Assistants:
       - Common Guide: assistants/index.md
       - Hermes: assistants/hermes.md
@@ -51,22 +53,19 @@ nav:
   - Tools & Sandboxing:
       - Overview: tools/index.md
       - sandbox-ctl: tools/sandbox-ctl.md
-      - Antigravity Launcher: tools/antigravity-launcher.md
   - Benchmarks:
       - Overview: benchmarks/index.md
       - Local Benchmark Runner: benchmarks/run-local-benchmark.md
       - Local Benchmark Report: benchmarks/local-benchmark.md
   - Research:
-      - Weekly Activity: research/weekly-devel-activity.md
-      - Agent Evidence: research/agent-evidence.md
-      - Hindsight Config: research/hindsight-config.md
+      - Strata Tuning: research/strata-tuning.md
       - Model Research (Chat): research/model-research-chat.md
       - Model Research (Embedding & Reranking): research/model-research-embedding-reranking.md
       - Model Research (TTS & STT): research/model-research-tts-stt.md
+      - Agent Evidence: research/agent-evidence.md
+      - Weekly Activity: research/weekly-devel-activity.md
+      - Hindsight Config: research/hindsight-config.md
       - Embedding & Reranking Engines: research/embedding-reranking-engines.md
       - TEI Embedding: research/tei-embedding.md
       - TEI Reranker: research/tei-reranker.md
-      - Strata Tuning: research/strata-tuning.md
-      - Plans:
-          - Local Router Live Endpoint: research/plans/local-router-live-endpoint-plan.md
   - Backlog & TODO: TODO.md
