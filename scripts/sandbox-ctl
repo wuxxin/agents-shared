@@ -294,6 +294,18 @@ class HooksConfig:
 
 
 @dataclass
+class HostSeedConfig:
+    """Host file seeded into the sandbox persistent home on install."""
+
+    path: str
+    overwrite: bool = False
+
+
+def _default_host_seeds() -> list[HostSeedConfig]:
+    return [HostSeedConfig(path=".gitconfig", overwrite=False)]
+
+
+@dataclass
 class SandboxConfig:
     """Top-level parsed sandbox YAML configuration."""
 
@@ -303,6 +315,7 @@ class SandboxConfig:
     private_basepath: str = "~/agent-private"
     init_default_project: bool = False
     install_source: str = ""
+    host_seeds: list[HostSeedConfig] = field(default_factory=_default_host_seeds)
     capabilities: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_CAPABILITIES))
     mounts: MountsConfig = field(default_factory=MountsConfig)
     env: dict[str, str | None] = field(default_factory=dict)
@@ -482,6 +495,29 @@ def parse_yaml_config(
                 )
             )
 
+    if "host_seeds" in data and data.get("host_seeds") is not None:
+        raw_seeds = data.get("host_seeds")
+        if not isinstance(raw_seeds, list):
+            raise ValueError("host_seeds must be a list of relative paths or {path, overwrite} maps")
+        host_seeds: list[HostSeedConfig] = []
+        for entry in raw_seeds:
+            if isinstance(entry, str):
+                rel = entry.strip()
+                overwrite = False
+            elif isinstance(entry, Mapping):
+                rel = str(entry.get("path") or "").strip()
+                overwrite = bool(entry.get("overwrite", False))
+            else:
+                continue
+            if not rel:
+                continue
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                raise ValueError(f"host_seeds entry must be relative to $HOME without '..': {rel!r}")
+            host_seeds.append(HostSeedConfig(path=rel, overwrite=overwrite))
+    else:
+        host_seeds = _default_host_seeds()
+
     return SandboxConfig(
         name=name,
         schema_version=int(data.get("schema_version", 1)),
@@ -489,6 +525,7 @@ def parse_yaml_config(
         private_basepath=str(data.get("private_basepath") or "~/agent-private"),
         init_default_project=bool(data.get("init_default_project", False)),
         install_source=str(data.get("install_source") or ""),
+        host_seeds=host_seeds,
         capabilities=caps,
         mounts=mounts,
         env=env,
@@ -1861,9 +1898,35 @@ def _parse_secret_flag(raw: str) -> tuple[str, str]:
     return k.strip(), v.strip()
 
 
+def apply_host_seeds(
+    cfg: SandboxConfig,
+    persistent_home: Path,
+    *,
+    no_seeds: bool = False,
+    refresh_seeds: bool = False,
+    host_home_dir: Path | None = None,
+) -> list[str]:
+    """Copy configured host_seeds from host $HOME into sandbox persistent_home."""
+    if no_seeds:
+        return []
+    src_root = host_home_dir or Path(host_home())
+    copied: list[str] = []
+    for seed in cfg.host_seeds:
+        src = src_root / seed.path
+        dst = persistent_home / seed.path
+        if not src.is_file():
+            continue
+        if refresh_seeds or seed.overwrite or not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied.append(seed.path)
+    return copied
+
+
 def cmd_install(args: list[str]) -> int:
     """Install sandbox directories, YAML config, binary stubs, units, desktops, and hooks."""
-    no_git_config = False
+    no_seeds = False
+    refresh_seeds = False
     new_config = False
     new_config_from: str | None = None
     no_start = False
@@ -1871,8 +1934,10 @@ def cmd_install(args: list[str]) -> int:
     i = 0
     while i < len(args):
         tok = args[i]
-        if tok == "--no-git-config":
-            no_git_config = True
+        if tok in ("--no-seeds", "--no-git-config"):
+            no_seeds = True
+        elif tok == "--refresh-seeds":
+            refresh_seeds = True
         elif tok == "--new-config":
             new_config = True
         elif tok == "--no-start":
@@ -1889,7 +1954,7 @@ def cmd_install(args: list[str]) -> int:
 
     if not positional:
         print(
-            "Usage: sandbox-ctl install <app_name> [--no-git-config] [--new-config | --new-config-from <path>] [--no-start]",
+            "Usage: sandbox-ctl install <app_name> [--no-seeds] [--refresh-seeds] [--new-config | --new-config-from <path>] [--no-start]",
             file=sys.stderr,
         )
         return 1
@@ -1927,11 +1992,12 @@ def cmd_install(args: list[str]) -> int:
     profile = build_effective_profile(cfg)
     initialize_sandbox(profile)
 
-    if not no_git_config:
-        host_gc = Path(host_home()) / ".gitconfig"
-        sb_gc = Path(profile.persistent_home) / ".gitconfig"
-        if host_gc.is_file() and not sb_gc.exists():
-            shutil.copy2(host_gc, sb_gc)
+    apply_host_seeds(
+        cfg,
+        Path(profile.persistent_home),
+        no_seeds=no_seeds,
+        refresh_seeds=refresh_seeds,
+    )
 
     if cfg.init_default_project:
         dp = Path(profile.work_dir) / "default"

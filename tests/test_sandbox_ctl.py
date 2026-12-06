@@ -494,3 +494,57 @@ def test_secret_parse_kpxc_spec_and_store_kpxc(
     with pytest.raises(RuntimeError, match="custom field"):
         resolver.store_kpxc("kpxc://mypai/mypai@dagu.localhost:API_KEY", "s3cr3t")
 
+
+def test_host_seeds_preserve_overwrite_and_flags(tmp_path: Path) -> None:
+    """Verify host_seeds parsing, preserve vs overwrite semantics, and --no-seeds / --refresh-seeds."""
+    host_dir = tmp_path / "host"
+    sb_dir = tmp_path / "sandbox"
+    (host_dir / ".config").mkdir(parents=True)
+    sb_dir.mkdir(parents=True)
+
+    (host_dir / ".gitconfig").write_text("[user]\nname = Host\n", encoding="utf-8")
+    (host_dir / ".config" / "mimeapps.list").write_text(
+        "[Default Applications]\nx-scheme-handler/https=librewolf.desktop\n", encoding="utf-8"
+    )
+
+    cfg = sctl.parse_yaml_config(
+        {
+            "schema_version": 1,
+            "name": "demo",
+            "host_seeds": [
+                ".gitconfig",
+                {"path": ".config/mimeapps.list", "overwrite": True},
+            ],
+        },
+        "demo",
+    )
+    assert [(s.path, s.overwrite) for s in cfg.host_seeds] == [
+        (".gitconfig", False),
+        (".config/mimeapps.list", True),
+    ]
+
+    # Pre-existing sandbox files: .gitconfig should be preserved, mimeapps.list overwritten
+    (sb_dir / ".gitconfig").write_text("[user]\nname = Sandbox\n", encoding="utf-8")
+    (sb_dir / ".config").mkdir(parents=True)
+    (sb_dir / ".config" / "mimeapps.list").write_text("stale\n", encoding="utf-8")
+
+    # --no-seeds skips everything
+    assert sctl.apply_host_seeds(cfg, sb_dir, no_seeds=True, host_home_dir=host_dir) == []
+    assert "stale" in (sb_dir / ".config" / "mimeapps.list").read_text(encoding="utf-8")
+
+    # Normal apply: preserves .gitconfig, overwrites mimeapps.list
+    copied = sctl.apply_host_seeds(cfg, sb_dir, host_home_dir=host_dir)
+    assert copied == [".config/mimeapps.list"]
+    assert "Sandbox" in (sb_dir / ".gitconfig").read_text(encoding="utf-8")
+    assert "librewolf.desktop" in (sb_dir / ".config" / "mimeapps.list").read_text(encoding="utf-8")
+
+    # --refresh-seeds overwrites even overwrite=False entries
+    refreshed = sctl.apply_host_seeds(cfg, sb_dir, refresh_seeds=True, host_home_dir=host_dir)
+    assert refreshed == [".gitconfig", ".config/mimeapps.list"]
+    assert "Host" in (sb_dir / ".gitconfig").read_text(encoding="utf-8")
+
+    # Reject path traversal
+    with pytest.raises(ValueError, match="relative"):
+        sctl.parse_yaml_config({"name": "bad", "host_seeds": ["../etc/passwd"]}, "bad")
+
+

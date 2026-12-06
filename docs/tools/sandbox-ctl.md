@@ -145,18 +145,18 @@ Manages host system configurations required for advanced features such as Polkit
   - `uninstall`: Removes the Polkit rule file from `/etc/polkit-1/rules.d/40-sandbox-sudo.rules`.
   - `status`: Checks if the Polkit rule file is installed on disk.
   - `cat`: Prints the JavaScript source code of the Polkit rule.
-### `install [--no-git-config] [--new-config] [--new-config-from <path>] [--no-start]`
+### `install [--no-seeds] [--refresh-seeds] [--new-config] [--new-config-from <path>] [--no-start]`
 
 Sets up:
 
 - the persistent sandbox home directory (`~/.local/sandbox/<app_name>`)
 - the workspace (`~/agent-private/<app_name>`)
-- creates/copies the environment configuration file (`~/.config/systemd/user/<app_name>.env`), establishes the symlink in `~/.local/bin/<app_name>`, generates the systemd user service unit file, and creates desktop files if `LAUNCHER_GUI=true` is configured.
-- `--new-config-from <path>` accepts a directory path by default (e.g. `--new-config-from ./`) and searches for `<dir>/<app_name>.env` (e.g. `./omp.env`), or accepts an explicit file path.
-- Automatically inserts/updates `LAUNCHER_INSTALL_SOURCE="<source_dir>"` in `~/.config/systemd/user/<app_name>.env` and exports `LAUNCHER_INSTALL_SOURCE` across all hook scripts, container sessions, and sidecar processes via `LAUNCHER_EXPORTS`.
-- copies your host's `~/.gitconfig` into the sandbox home to preserve your Git identity (unless `--no-git-config` is supplied).
-- **Sandboxed Install Hooks**: Executes all commands listed in `LAUNCHER_INSTALL_CMDS` sequentially **inside the sandbox**. Commands execute from first to last (logging warnings if an individual command fails) seeing only the sandboxed filesystem and environment.
-- Use `--no-start` to register files without automatically enabling/starting the service (if `LAUNCHER_SERVICE_ENABLED=true` is configured).
+- creates/copies the configuration file (`~/.config/systemd/user/<app_name>.yml`), establishes wrapper symlinks in `~/.local/bin/`, generates the systemd user service unit file, and creates desktop entries.
+- `--new-config-from <path>` accepts a directory path (e.g. `--new-config-from ./`) and searches for `<dir>/<app_name>.yml`, or accepts an explicit file path.
+- Automatically inserts/updates `install_source` and exports `LAUNCHER_INSTALL_SOURCE` across hook scripts, container sessions, and sidecar processes.
+- **Host Seeds (`host_seeds`):** Copies configured relative files from host `$HOME` into the sandbox home (default: `[".gitconfig"]`). Entries can be bare relative paths (copy if missing, preserving sandbox edits) or `{ path: .config/mimeapps.list, overwrite: true }` (refresh from host on every install). Pass `--no-seeds` (`--no-git-config` alias) to skip seeding or `--refresh-seeds` to overwrite all seeded files from the host.
+- **Sandboxed Install Hooks**: Executes all commands listed in `hooks.install` sequentially **inside the sandbox**. Commands execute from first to last (logging warnings if an individual command fails) seeing only the sandboxed filesystem and environment.
+- Use `--no-start` to register files without automatically enabling/starting the service (if `service.enabled: true` is configured).
 
 ### Named systemd Service
 
