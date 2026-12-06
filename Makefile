@@ -7,7 +7,6 @@ SHELL := /usr/bin/env bash
 VENV ?= .venv
 VENV_BIN = $(VENV)/bin
 PYTHON = $(if $(wildcard $(VENV_BIN)/python),$(VENV_BIN)/python,python3)
-MKDOCS_DEPS = mkdocs mkdocs-material mkdocs-include-markdown-plugin pymdown-extensions
 
 .PHONY: help buildenv docs docs-online-build docs-serve docs-clean clean cleanenv
 
@@ -25,15 +24,14 @@ help: ## Show this help message and list available targets
 	@echo "  Python Binary:    $(PYTHON)"
 	@echo "========================================================================"
 
-buildenv: ## Provision local virtual environment with uv and install docs dependencies
+buildenv: ## Provision local virtual environment with uv from pyproject.toml
 	@if [ ! -d "$(VENV)" ]; then \
 		echo "==> Creating virtual environment in $(VENV)..."; \
 		uv venv $(VENV); \
 	fi
-	@if [ ! -x "$(VENV_BIN)/mkdocs" ]; then \
-		echo "==> Installing MkDocs dependencies..."; \
-		uv pip install --python $(VENV_BIN)/python $(MKDOCS_DEPS); \
-	fi
+	@echo "==> Installing docs and test dependencies from pyproject.toml..."
+	@uv pip install --python $(VENV_BIN)/python -e ".[docs,test]"
+	@echo "==> Environment ready: $(VENV_BIN)/python"
 
 docs: buildenv ## Build docs for local file:// browsing
 	@echo "==> Building MkDocs site for local usage..."

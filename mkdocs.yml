@@ -1,4 +1,7 @@
 site_name: Agents Shared Infrastructure
+site_url: https://wuxxin.github.io/agents-shared/
+repo_url: https://github.com/wuxxin/agents-shared
+repo_name: wuxxin/agents-shared
 
 theme:
   name: material
