@@ -299,8 +299,7 @@ def test_secret_resolver_uri_and_kpxc(
         == "github_pat_distinct_value"
     )
     assert (
-        resolver.resolve("kpxc://mypai/huggingface-readonly@harness.local")
-        == "hf_distinct_value"
+        resolver.resolve("kpxc://mypai/huggingface-readonly@harness.local") == "hf_distinct_value"
     )
     assert any(
         "host=harness.local\n" in i and "username=huggingface-readonly\n" in i for i in seen_inputs
@@ -584,7 +583,9 @@ def test_run_sandbox_secrets_never_on_cmdline_and_pipe_flag(
 
     # bwrap engine
     prof.engine = "bwrap"
-    monkeypatch.setattr(sctl.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    monkeypatch.setattr(
+        sctl.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None
+    )
     assert sctl.run_sandbox(cfg, prof, ["/usr/bin/true"]) == 0
     bw_cmd, bw_env = seen[-1]
     assert all("top_secret_999" not in tok for tok in bw_cmd)
@@ -738,7 +739,9 @@ def test_secret_resolver_boot_wait_unlock_non_tty(
 def test_v2_strict_validation_and_scoped_helpers(isolated_home: Path) -> None:
     """Verify v2 rejects singular service/isolated_helper/sidecars/unknown helpers and scopes helper sockets."""
     with pytest.raises(ValueError, match="singular 'service:'"):
-        sctl.parse_yaml_config({"schema_version": 2, "name": "x", "service": {"enabled": True}}, "x")
+        sctl.parse_yaml_config(
+            {"schema_version": 2, "name": "x", "service": {"enabled": True}}, "x"
+        )
     with pytest.raises(ValueError, match="singular 'isolated_helper:'"):
         sctl.parse_yaml_config(
             {"schema_version": 2, "name": "x", "isolated_helper": {"enabled": True}}, "x"
@@ -853,7 +856,9 @@ def test_v2_strict_validation_and_scoped_helpers(isolated_home: Path) -> None:
         "profiles": {
             "headless-agy": {
                 "helpers": ["mypai-dbus-secrets-proxy"],
-                "env": {"DBUS_SESSION_BUS_ADDRESS": "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock"},
+                "env": {
+                    "DBUS_SESSION_BUS_ADDRESS": "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets.sock"
+                },
             }
         },
     }
@@ -943,4 +948,72 @@ def test_v2_strict_validation_and_scoped_helpers(isolated_home: Path) -> None:
         assert not (u_dir / uname).exists()
 
 
+def test_explicit_target_unit_and_secret_export_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sctl = load_sandbox_ctl()
+    home = tmp_path / "home"
+    xdg_run = tmp_path / "run"
+    u_dir = home / ".config" / "systemd" / "user"
+    u_dir.mkdir(parents=True)
+    xdg_run.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_run))
 
+    # 1. `sandbox-ctl restart mypai.target` must pass `mypai.target` (never `mypai.target.service`)
+    calls: list[list[str]] = []
+
+    class _FakeRes:
+        returncode = 0
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> _FakeRes:
+        calls.append(cmd)
+        return _FakeRes()
+
+    monkeypatch.setattr(sctl.subprocess, "run", _fake_run)
+    assert sctl.main(["sandbox-ctl", "restart", "mypai.target"]) == 0
+    assert calls[-1] == ["systemctl", "--user", "restart", "mypai.target"]
+
+    # 2. `cmd_secret_export` reuses valid 0600 RAM env file, refreshes on --refresh, and dedups --all
+    raw_v2 = {
+        "schema_version": 2,
+        "general": {"secrets": {"TOK": "kpxc://mypai/tok.localhost"}},
+        "helpers": {
+            "h1": {
+                "enabled": True,
+                "cmd": "/usr/bin/true",
+                "secrets": {"TOK": "kpxc://mypai/tok.localhost"},
+            }
+        },
+        "services": {
+            "s1": {
+                "enabled": True,
+                "cmd": "/usr/bin/true",
+                "secrets": {"EXTRA": "kpxc://mypai/extra.localhost"},
+            }
+        },
+    }
+    (u_dir / "demo.yml").write_text(sctl._yaml_dump(raw_v2), encoding="utf-8")
+
+    lookups: list[str] = []
+
+    def _fake_kpxc(self: Any, spec: str) -> str:
+        lookups.append(spec)
+        return f"val-{len(lookups)}"
+
+    monkeypatch.setattr(sctl.SecretResolver, "_resolve_kpxc", _fake_kpxc)
+
+    # First --all resolves each unique kpxc:// URI only once (deduped across h1 and s1)
+    assert sctl.cmd_secret_export(["demo", "--all"]) == 0
+    assert lookups == ["mypai/tok.localhost", "mypai/extra.localhost"]
+
+    # Second run without --refresh reuses existing 0600 RAM files (0 KeePassXC calls!)
+    lookups.clear()
+    assert sctl.cmd_secret_export(["demo", "--service", "s1"]) == 0
+    assert sctl.cmd_secret_export(["demo", "--helper", "h1"]) == 0
+    assert lookups == []
+
+    # --refresh forces re-resolution from KeePassXC
+    assert sctl.cmd_secret_export(["demo", "--service", "s1", "--refresh"]) == 0
+    assert len(lookups) == 2

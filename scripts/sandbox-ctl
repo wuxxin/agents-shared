@@ -610,9 +610,7 @@ def _parse_systemd_knobs(
             if raw.get("restart_max_delay_sec") is not None
             else None
         ),
-        restart_steps=(
-            int(raw["restart_steps"]) if raw.get("restart_steps") is not None else None
-        ),
+        restart_steps=(int(raw["restart_steps"]) if raw.get("restart_steps") is not None else None),
         timeout_start_sec=(
             str(raw["timeout_start_sec"]) if raw.get("timeout_start_sec") is not None else None
         ),
@@ -737,9 +735,7 @@ def parse_yaml_config(
             cmd=str(hraw.get("cmd") or ""),
             args=[str(a) for a in (hraw.get("args") or [])],
             workdir=str(hraw["workdir"]) if hraw.get("workdir") else None,
-            slice=_normalize_unit_name(str(hraw["slice"]), ".slice")
-            if hraw.get("slice")
-            else None,
+            slice=_normalize_unit_name(str(hraw["slice"]), ".slice") if hraw.get("slice") else None,
             expose_sockets=list(hraw.get("expose_sockets") or []),
             mounts=_parse_mounts(hraw.get("mounts")),
             env=_parse_dict_nullable(hraw.get("env")),
@@ -766,9 +762,7 @@ def parse_yaml_config(
             cmd=str(sraw.get("cmd") or ""),
             args=[str(a) for a in (sraw.get("args") or [])],
             workdir=str(sraw["workdir"]) if sraw.get("workdir") else None,
-            slice=_normalize_unit_name(str(sraw["slice"]), ".slice")
-            if sraw.get("slice")
-            else None,
+            slice=_normalize_unit_name(str(sraw["slice"]), ".slice") if sraw.get("slice") else None,
             helpers=_parse_str_list(sraw.get("helpers")),
             capabilities={str(k): bool(v) for k, v in (sraw.get("capabilities") or {}).items()},
             mounts=_parse_mounts(sraw.get("mounts")),
@@ -911,7 +905,9 @@ def parse_yaml_config(
     if "host_seeds" in data and data.get("host_seeds") is not None:
         raw_seeds = data.get("host_seeds")
         if not isinstance(raw_seeds, list):
-            raise ValueError("host_seeds must be a list of relative paths or {path, overwrite} maps")
+            raise ValueError(
+                "host_seeds must be a list of relative paths or {path, overwrite} maps"
+            )
         host_seeds: list[HostSeedConfig] = []
         for entry in raw_seeds:
             if isinstance(entry, str):
@@ -926,7 +922,9 @@ def parse_yaml_config(
                 continue
             rel_path = Path(rel)
             if rel_path.is_absolute() or ".." in rel_path.parts:
-                raise ValueError(f"host_seeds entry must be relative to $HOME without '..': {rel!r}")
+                raise ValueError(
+                    f"host_seeds entry must be relative to $HOME without '..': {rel!r}"
+                )
             host_seeds.append(HostSeedConfig(path=rel, overwrite=overwrite))
     else:
         host_seeds = _default_host_seeds()
@@ -935,9 +933,7 @@ def parse_yaml_config(
         name=name,
         schema_version=schema_version,
         engine=str(data.get("engine") or "auto"),
-        persistent_home=(
-            str(data["persistent_home"]) if data.get("persistent_home") else None
-        ),
+        persistent_home=(str(data["persistent_home"]) if data.get("persistent_home") else None),
         private_basepath=str(data.get("private_basepath") or "~/agent-private"),
         init_default_project=bool(data.get("init_default_project", False)),
         install_source=str(data.get("install_source") or ""),
@@ -1098,6 +1094,7 @@ class SecretResolver:
         self._config = kpxc_config
         self._wait_unlock_s = max(0.0, float(wait_unlock_s))
         self._poll_interval_s = max(0.05, float(poll_interval_s))
+        self._cache: dict[str, str] = {}
 
     def find_socket(self, *, wait_s: float | None = None) -> str:
         """Locate the KeePassXC BrowserServer UNIX socket (optionally polling until wait_s)."""
@@ -1199,20 +1196,25 @@ class SecretResolver:
     def resolve(self, uri: str) -> str:
         """Resolve a secret URI in memory without writing anything to disk."""
         norm = self.normalize_uri(uri)
+        if norm in self._cache:
+            return self._cache[norm]
         if norm.startswith("env://"):
             var_name = norm[len("env://") :]
             if var_name not in os.environ:
                 raise RuntimeError(f"Secret env var '{var_name}' is not set.")
-            return os.environ[var_name]
-        if norm.startswith("cmd://"):
+            val = os.environ[var_name]
+        elif norm.startswith("cmd://"):
             cmd_str = norm[len("cmd://") :]
             res = subprocess.run(
                 ["/usr/bin/bash", "-c", cmd_str], capture_output=True, text=True, check=True
             )
-            return res.stdout.rstrip("\r\n")
-        if norm.startswith("kpxc://"):
-            return self._resolve_kpxc(norm[len("kpxc://") :])
-        raise RuntimeError(f"Unsupported secret URI: '{uri}'")
+            val = res.stdout.rstrip("\r\n")
+        elif norm.startswith("kpxc://"):
+            val = self._resolve_kpxc(norm[len("kpxc://") :])
+        else:
+            raise RuntimeError(f"Unsupported secret URI: '{uri}'")
+        self._cache[norm] = val
+        return val
 
     @staticmethod
     def _is_locked_error(msg: str) -> bool:
@@ -1801,9 +1803,7 @@ def build_systemd_properties(
     props.append("PrivateIPC=no" if caps.get("ipc_share", False) else "PrivateIPC=yes")
 
     restrict_suid = (
-        "yes" if knobs.restrict_suidsgid else "no"
-        if knobs.restrict_suidsgid is not None
-        else "no"
+        "yes" if knobs.restrict_suidsgid else "no" if knobs.restrict_suidsgid is not None else "no"
     )
     umask_val = knobs.umask or "0077"
     props.extend(
@@ -1828,9 +1828,7 @@ def build_systemd_properties(
     if knobs.restrict_namespaces:
         props.append(f"RestrictNamespaces={knobs.restrict_namespaces}")
     if knobs.memory_deny_write_execute is not None:
-        props.append(
-            f"MemoryDenyWriteExecute={'yes' if knobs.memory_deny_write_execute else 'no'}"
-        )
+        props.append(f"MemoryDenyWriteExecute={'yes' if knobs.memory_deny_write_execute else 'no'}")
     if knobs.system_call_architectures:
         props.append(f"SystemCallArchitectures={knobs.system_call_architectures}")
     if knobs.memory_high:
@@ -2252,9 +2250,7 @@ def run_sandbox(
             profile, target_cwd, cfg.private_basepath, resolved_secrets
         )
         use_pipe = (
-            pipe_mode
-            if pipe_mode is not None
-            else not (sys.stdin.isatty() and sys.stdout.isatty())
+            pipe_mode if pipe_mode is not None else not (sys.stdin.isatty() and sys.stdout.isatty())
         )
         io_flag = "--pipe" if use_pipe else "--pty"
         full_cmd = [
@@ -2546,7 +2542,14 @@ def render_service_unit(cfg: SandboxConfig, service_name: str | None = None) -> 
     wanted_by = list(deps.wanted_by) if deps.wanted_by else ["default.target"]
     install_lines = ["[Install]", *_format_dep_lines("WantedBy", wanted_by)]
 
-    return "\n".join(unit_lines) + "\n\n" + "\n".join(svc_lines) + "\n\n" + "\n".join(install_lines) + "\n"
+    return (
+        "\n".join(unit_lines)
+        + "\n\n"
+        + "\n".join(svc_lines)
+        + "\n\n"
+        + "\n".join(install_lines)
+        + "\n"
+    )
 
 
 def render_isolated_helper_unit(cfg: SandboxConfig, helper_name: str | None = None) -> str:
@@ -2815,10 +2818,7 @@ def _v2_root_start_units(cfg: SandboxConfig) -> list[str]:
     """Compute top-level targets (or enabled services/helpers) to start/stop/restart for a v2 config."""
     if cfg.targets:
         child_targets = {
-            part
-            for tgt in cfg.targets.values()
-            for part in tgt.part_of
-            if part.endswith(".target")
+            part for tgt in cfg.targets.values() for part in tgt.part_of if part.endswith(".target")
         }
         all_tgt_names = {f"{t}.target" for t in cfg.targets}
         # Root targets are targets not listed as PartOf another target in this YAML
@@ -3383,7 +3383,9 @@ def cmd_secret(args: list[str]) -> int:
             help="Entry URI or host (e.g. kpxc://mypai/mypai@dagu.localhost or dagu.localhost)",
         )
         ap.add_argument("-g", "--group", default="", help="Override KeePassXC group name")
-        ap.add_argument("-u", "--user", default="", help="Override username (default: parsed or 'mypai')")
+        ap.add_argument(
+            "-u", "--user", default="", help="Override username (default: parsed or 'mypai')"
+        )
         ap.add_argument("--secret", default=None, help="Secret value (otherwise prompt or stdin)")
         ap.add_argument(
             "--generate",
@@ -3625,12 +3627,60 @@ def _write_runtime_env_file(runtime_dir: Path, filename: str, resolved: dict[str
         raise
 
 
+def _existing_runtime_env_matches(
+    runtime_dir: Path, filename: str, expected_keys: set[str]
+) -> bool:
+    """Return True if an existing 0600 RAM-only runtime env file has the exact expected keys."""
+    target = runtime_dir / filename
+    try:
+        st = target.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != host_uid() or (st.st_mode & 0o077) != 0:
+        return False
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    found: set[str] = set()
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        k = k.strip()
+        if not k or not v.strip():
+            return False
+        found.add(k)
+    return found == expected_keys
+
+
+def _export_unit_secrets(
+    resolver: SecretResolver,
+    runtime_dir: Path,
+    filename: str,
+    secrets_map: dict[str, str],
+    *,
+    refresh: bool = False,
+) -> None:
+    if (
+        not refresh
+        and secrets_map
+        and _existing_runtime_env_matches(runtime_dir, filename, set(secrets_map.keys()))
+    ):
+        return
+    resolved = resolver.resolve_map(secrets_map)
+    _write_runtime_env_file(runtime_dir, filename, resolved)
+
+
 def cmd_secret_export(
     app_name_or_args: str | list[str],
     *,
     service_name: str | None = None,
     helper_name: str | None = None,
     wait_unlock_s: float = 0.0,
+    refresh: bool = False,
+    export_all: bool = False,
 ) -> int:
     """Resolve service/helper secrets on the host into 0600 RAM-only $XDG_RUNTIME_DIR/sandbox-ctl/<unit>.env."""
     if isinstance(app_name_or_args, list):
@@ -3655,13 +3705,18 @@ def cmd_secret_export(
                 i += 2
                 continue
             elif tok.startswith("--wait-unlock="):
-                wait_unlock_s = float(app_name_or_args[i + 1].split("=", 1)[1]) if "=" not in tok else float(tok.split("=", 1)[1])
+                wait_unlock_s = float(tok.split("=", 1)[1])
+            elif tok == "--refresh":
+                refresh = True
+            elif tok == "--all":
+                export_all = True
             else:
                 pos.append(tok)
             i += 1
         if not pos:
             print(
-                "Usage: sandbox-ctl secret-export <app_name> [--service <name> | --helper <name>] [--wait-unlock <sec>]",
+                "Usage: sandbox-ctl secret-export <app_name> "
+                "[--service <name> | --helper <name> | --all] [--wait-unlock <sec>] [--refresh]",
                 file=sys.stderr,
             )
             return 1
@@ -3678,17 +3733,41 @@ def cmd_secret_export(
     runtime_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(runtime_dir, 0o700)
 
+    if export_all and cfg.schema_version >= 2:
+        try:
+            for h_name, hlp in cfg.helpers.items():
+                if not hlp.enabled:
+                    continue
+                h_map = merge_env({}, hlp.secrets)
+                if h_map:
+                    _export_unit_secrets(
+                        resolver, runtime_dir, f"{h_name}.env", h_map, refresh=refresh
+                    )
+            for s_name, svc in cfg.services.items():
+                if not svc.enabled:
+                    continue
+                s_map = merge_env(cfg.secrets, svc.secrets)
+                if s_map:
+                    _export_unit_secrets(
+                        resolver, runtime_dir, f"{s_name}.env", s_map, refresh=refresh
+                    )
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
     if helper_name:
         if helper_name not in cfg.helpers:
             print(f"Error: Helper '{helper_name}' not found in '{cfg.name}'.", file=sys.stderr)
             return 1
         secrets_map = merge_env({}, cfg.helpers[helper_name].secrets)
         try:
-            resolved = resolver.resolve_map(secrets_map)
+            _export_unit_secrets(
+                resolver, runtime_dir, f"{helper_name}.env", secrets_map, refresh=refresh
+            )
         except RuntimeError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-        _write_runtime_env_file(runtime_dir, f"{helper_name}.env", resolved)
         return 0
 
     if service_name:
@@ -3697,30 +3776,34 @@ def cmd_secret_export(
             return 1
         secrets_map = merge_env(cfg.secrets, cfg.services[service_name].secrets)
         try:
-            resolved = resolver.resolve_map(secrets_map)
+            _export_unit_secrets(
+                resolver, runtime_dir, f"{service_name}.env", secrets_map, refresh=refresh
+            )
         except RuntimeError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-        _write_runtime_env_file(runtime_dir, f"{service_name}.env", resolved)
         return 0
 
     # v1 single-service + sidecar secrets
     secrets_map = merge_env(cfg.secrets, cfg.service.secrets)
     try:
-        resolved = resolver.resolve_map(secrets_map)
-        sidecar_resolved: dict[str, dict[str, str]] = {}
+        if secrets_map or not any(merge_env({}, sc.secrets) for sc in cfg.service.sidecars):
+            _export_unit_secrets(
+                resolver, runtime_dir, f"{cfg.name}.env", secrets_map, refresh=refresh
+            )
         for sc in cfg.service.sidecars:
             sc_map = merge_env({}, sc.secrets)
             if sc_map:
-                sidecar_resolved[sc.name] = resolver.resolve_map(sc_map)
+                _export_unit_secrets(
+                    resolver,
+                    runtime_dir,
+                    f"{cfg.name}-sidecar-{sc.name}.env",
+                    sc_map,
+                    refresh=refresh,
+                )
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-
-    if resolved or not sidecar_resolved:
-        _write_runtime_env_file(runtime_dir, f"{cfg.name}.env", resolved)
-    for sc_name, sc_vals in sidecar_resolved.items():
-        _write_runtime_env_file(runtime_dir, f"{cfg.name}-sidecar-{sc_name}.env", sc_vals)
     return 0
 
 
@@ -3868,9 +3951,16 @@ def main(argv: list[str] | None = None) -> int:
     if sub == "secret-export" and rest:
         return cmd_secret_export(rest)
     if sub in ("start", "stop", "restart", "status", "enable", "disable") and rest:
+        explicit_unit_suffixes = (".target", ".service", ".timer", ".slice", ".socket")
+        if rest[0].endswith(explicit_unit_suffixes):
+            return subprocess.run(
+                ["systemctl", "--user", sub, rest[0], *rest[1:]], check=False
+            ).returncode
         cfg = load_config(rest[0])
-        if cfg.schema_version >= 2 and sub in ("enable", "disable") and not (
-            len(rest) > 1 and not rest[1].startswith("-")
+        if (
+            cfg.schema_version >= 2
+            and sub in ("enable", "disable")
+            and not (len(rest) > 1 and not rest[1].startswith("-"))
         ):
             units = _v2_units_to_enable(cfg)
             extra_args = rest[1:]
