@@ -363,6 +363,30 @@ fi
 
 ---
 
+## Schema v2 (Multi-Service, Layered Slices/Targets & Scoped Helpers)
+
+Setting `schema_version: 2` in `<app_name>.yml` enables multi-unit declarative sandboxes with layered resource envelopes, delayed startup targets, and least-privilege helper socket scoping. Strict v2 rejects singular `service:`, `isolated_helper:`, and `sidecars:` (declare each daemon under `services:` and each host companion under `helpers:`).
+
+- **`persistent_home`:** Optional override for the default `~/.local/sandbox/<app_name>` directory (for example `persistent_home: ~/.local/sandbox/signal-cli`).
+- **`slices:`:** Declares systemd user `.slice` resource envelopes (`description`, `cpu_weight`, `memory_high`, `memory_max`, `tasks_max`, `io_weight`).
+- **`targets:` & `startup_delay`:** Declares `.target` groupings (`description`, `wants`, `requires`, `after`, `before`, `part_of`, `wanted_by`). Setting `startup_delay` (e.g. `startup_delay: 60s`) generates `<target>.timer` (`OnActiveSec=<delay>`) enabled at login so KeePassXC unlocks first, while manual `systemctl --user start <target>.target` remains instant.
+- **`helpers:` & opt-in consumer `helpers: [...]`:** Declares unsandboxed host companion services with `expose_sockets` (`[{src, dst, ro}]`). Helper sockets are bind-mounted **only** into `general`, `services.<name>`, or `profiles.<name>` entries that explicitly opt in via `helpers: [<helper-name>]`.
+- **`services:`:** Declares independent `<service>.service` units (replacing v1 `sidecars:`), each supporting `enabled`, `description`, `cmd`, `args`, `workdir`, `slice`, `helpers`, `capabilities`, `mounts`, `env`, `env_files`, `secrets`, `secrets_wait_unlock`, `unit`, and `systemd`.
+- **`unit:` & `systemd:` knobs:**
+
+  - `unit:` sets explicit `[Unit]` / `[Install]` ordering and limits (`after`, `before`, `wants`, `requires`, `part_of`, `binds_to`, `wanted_by`, `start_limit_interval_sec`, `start_limit_burst`).
+  - `systemd:` sets `[Service]` lifecycle and hardening knobs (`type`, `restart`, `restart_sec`, `restart_max_delay_sec`, `restart_steps`, `timeout_start_sec`, `timeout_stop_sec`, `kill_mode`, `kill_signal`, `success_exit_status`, `restart_force_exit_status`, `exec_start_pre`, `exec_stop_post`, `memory_high`, `memory_max`, `cpu_weight`, `runtime_directory`, `runtime_directory_preserve`, `protect_proc`, `restrict_namespaces`, `restrict_suidsgid`, `memory_deny_write_execute`, `system_call_architectures`, `umask`, `syslog_identifier`).
+
+- **`env_files`:** Accepts a list of host paths (with optional leading `-` or `{path, optional: true}` dicts) merged additively across `general`, `services`, `helpers`, and `profiles`.
+- **`capabilities.network` & optional `mounts.extra`:** `capabilities.network` defaults to `true`; setting `false` isolates networking (`PrivateNetwork=yes` / `--unshare-net`). `mounts.extra` accepts `{src, dst, ro, create, optional}` maps where `optional: true` skips missing host paths and `create` controls whether missing host directories are auto-created.
+- **CLI & secret runtime behavior (`--pipe`/`--pty`, `--wait-unlock`, non-cmdline secrets):**
+
+  - `run`, `hotrun`, `shell`, `hotshell`, and `guishell` auto-select `systemd-run --pty` when stdin and stdout are both TTYs and `--pipe` otherwise, with explicit `--pipe` / `--pty` overrides.
+  - `secrets_wait_unlock` (default `120` s) and `secret-run` / `secret-export --wait-unlock <sec>` poll the KeePassXC BrowserServer socket until unlocked.
+  - Transient `systemd-run` commands pass secrets via valueless `--setenv=KEY` and the child process environment (never on the command line), while persistent units receive RAM-only `0600` `EnvironmentFile=%t/sandbox-ctl/<unit>.env`.
+
+---
+
 ## Configuration (`.env` file)
 
 Each application's environment configuration file is stored on the host at:

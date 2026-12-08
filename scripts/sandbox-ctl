@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fcntl
 import getpass
 import glob
 import json
@@ -33,6 +34,7 @@ import yaml
 
 LAUNCHER_NAME = "sandbox-ctl"
 DEFAULT_CAPABILITIES: dict[str, bool] = {
+    "network": True,
     "xdg_runtime": True,
     "ssh_auth": True,
     "wayland": True,
@@ -170,17 +172,57 @@ class MountSpec:
     src: str
     dst: str
     ro: bool = False
+    create: bool | None = None
+    optional: bool = False
+
+
+@dataclass
+class EnvFileSpec:
+    """Systemd EnvironmentFile= specification."""
+
+    path: str
+    optional: bool = False
+
+
+def parse_env_files(raw: list[Any] | None) -> list[EnvFileSpec]:
+    """Parse env_files list of strings ('-~/.config/a.env' or '~/.config/a.env') or dicts."""
+    if not raw:
+        return []
+    out: list[EnvFileSpec] = []
+    for item in raw:
+        if isinstance(item, str):
+            s = item.strip()
+            if not s:
+                continue
+            optional = s.startswith("-")
+            path = s[1:].strip() if optional else s
+            if path:
+                out.append(EnvFileSpec(path=path, optional=optional))
+        elif isinstance(item, Mapping):
+            path = str(item.get("path") or "").strip()
+            if not path:
+                continue
+            optional = bool(item.get("optional", path.startswith("-")))
+            if path.startswith("-"):
+                path = path[1:].strip()
+            out.append(EnvFileSpec(path=path, optional=optional))
+    return out
 
 
 def parse_extra_mount(
     item: str | dict[str, Any], extra_vars: dict[str, str] | None = None
 ) -> MountSpec:
-    """Parse 'host:sandbox[:ro|rw]' or {src, dst, ro} into MountSpec."""
+    """Parse 'host:sandbox[:ro|rw]' or {src, dst, ro, create, optional} into MountSpec."""
     home = host_home()
+    create: bool | None = None
+    optional = False
     if isinstance(item, dict):
         src = resolve_path(str(item["src"]), extra_vars)
         dst_raw = str(item.get("dst") or item["src"])
         ro = bool(item.get("ro", False))
+        if "create" in item and item["create"] is not None:
+            create = bool(item["create"])
+        optional = bool(item.get("optional", False))
     else:
         raw = str(item).strip()
         ro = False
@@ -197,7 +239,15 @@ def parse_extra_mount(
         src = resolve_path(src_raw, extra_vars)
     dst_expanded = resolve_path(dst_raw, extra_vars)
     dst = dst_expanded if dst_expanded.startswith("/") else f"{home}/{dst_expanded}"
-    return MountSpec(src=src, dst=dst, ro=ro)
+    return MountSpec(src=src, dst=dst, ro=ro, create=create, optional=optional)
+
+
+def _normalize_unit_name(name: str, default_suffix: str) -> str:
+    """Append default_suffix (e.g. '.slice', '.target', '.service') if no unit suffix is present."""
+    s = name.strip()
+    if "." in s:
+        return s
+    return f"{s}{default_suffix}"
 
 
 @dataclass
@@ -210,8 +260,82 @@ class MountsConfig:
 
 
 @dataclass
+class SliceConfig:
+    """Systemd user .slice resource envelope."""
+
+    name: str
+    description: str = ""
+    cpu_weight: int | None = None
+    memory_high: str | None = None
+    memory_max: str | None = None
+    tasks_max: str | None = None
+    io_weight: int | None = None
+
+
+@dataclass
+class TargetConfig:
+    """Systemd user .target grouping (with optional startup_delay .timer)."""
+
+    name: str
+    description: str = ""
+    wants: list[str] = field(default_factory=list)
+    requires: list[str] = field(default_factory=list)
+    after: list[str] = field(default_factory=list)
+    before: list[str] = field(default_factory=list)
+    part_of: list[str] = field(default_factory=list)
+    wanted_by: list[str] = field(default_factory=list)
+    startup_delay: str | None = None
+
+
+@dataclass
+class UnitDepsConfig:
+    """Explicit systemd [Unit] / [Install] dependency directives."""
+
+    after: list[str] = field(default_factory=list)
+    before: list[str] = field(default_factory=list)
+    wants: list[str] = field(default_factory=list)
+    requires: list[str] = field(default_factory=list)
+    part_of: list[str] = field(default_factory=list)
+    binds_to: list[str] = field(default_factory=list)
+    wanted_by: list[str] = field(default_factory=list)
+    start_limit_interval_sec: str | None = None
+    start_limit_burst: int | None = None
+
+
+@dataclass
+class SystemdKnobsConfig:
+    """Explicit systemd [Service] lifecycle and hardening knobs."""
+
+    type: str = "simple"
+    restart: str = "always"
+    restart_sec: str | None = None
+    restart_max_delay_sec: str | None = None
+    restart_steps: int | None = None
+    timeout_start_sec: str | None = None
+    timeout_stop_sec: str | None = "30"
+    kill_mode: str = "mixed"
+    kill_signal: str = "SIGTERM"
+    success_exit_status: str | None = None
+    restart_force_exit_status: str | None = None
+    exec_start_pre: list[str] = field(default_factory=list)
+    exec_stop_post: list[str] = field(default_factory=list)
+    memory_high: str | None = None
+    memory_max: str | None = None
+    cpu_weight: int | None = None
+    runtime_directory: str | None = None
+    runtime_directory_preserve: str | None = None
+    protect_proc: str | None = None
+    restrict_namespaces: str | None = None
+    restrict_suidsgid: bool | None = None
+    memory_deny_write_execute: bool | None = None
+    system_call_architectures: str | None = None
+    umask: str | None = None
+    syslog_identifier: str | None = None
+
+
+@dataclass
 class SidecarConfig:
-    """Sidecar process running alongside the main service inside one systemd unit."""
+    """Sidecar process running alongside the main service inside one systemd unit (v1 compat)."""
 
     name: str
     cmd: str
@@ -222,40 +346,60 @@ class SidecarConfig:
 
 @dataclass
 class ServiceConfig:
-    """Main sandboxed systemd user service configuration."""
+    """Sandboxed systemd user service configuration."""
 
+    name: str = ""
     enabled: bool = False
+    description: str = ""
     cmd: str = "sleep"
     args: list[str] = field(default_factory=lambda: ["10"])
     workdir: str | None = None
+    slice: str | None = None
+    helpers: list[str] = field(default_factory=list)
     capabilities: dict[str, bool] = field(default_factory=dict)
     mounts: MountsConfig = field(default_factory=MountsConfig)
     env: dict[str, str | None] = field(default_factory=dict)
+    env_files: list[EnvFileSpec] = field(default_factory=list)
     secrets: dict[str, str | None] = field(default_factory=dict)
+    secrets_wait_unlock: int = 120
+    unit: UnitDepsConfig = field(default_factory=UnitDepsConfig)
+    systemd: SystemdKnobsConfig = field(default_factory=SystemdKnobsConfig)
     sidecars: list[SidecarConfig] = field(default_factory=list)
 
 
 @dataclass
 class IsolatedHelperConfig:
-    """Optional unsandboxed host companion unit auto-started with main service."""
+    """Unsandboxed host companion service configuration."""
 
+    name: str = ""
     enabled: bool = False
+    description: str = ""
     cmd: str = ""
     args: list[str] = field(default_factory=list)
+    workdir: str | None = None
+    slice: str | None = None
     expose_sockets: list[str | dict[str, Any]] = field(default_factory=list)
     mounts: MountsConfig = field(default_factory=MountsConfig)
     env: dict[str, str | None] = field(default_factory=dict)
+    env_files: list[EnvFileSpec] = field(default_factory=list)
     secrets: dict[str, str | None] = field(default_factory=dict)
+    secrets_wait_unlock: int = 120
+    unit: UnitDepsConfig = field(default_factory=UnitDepsConfig)
+    systemd: SystemdKnobsConfig = field(
+        default_factory=lambda: SystemdKnobsConfig(restart="always", restart_sec="5")
+    )
 
 
 @dataclass
 class ProfileConfig:
-    """Named capability/mount/env/secret overlay under top-level `profiles:`."""
+    """Named capability/mount/env/secret/helper overlay under top-level `profiles:`."""
 
     capabilities: dict[str, bool] = field(default_factory=dict)
     mounts: MountsConfig = field(default_factory=MountsConfig)
     env: dict[str, str | None] = field(default_factory=dict)
+    env_files: list[EnvFileSpec] = field(default_factory=list)
     secrets: dict[str, str | None] = field(default_factory=dict)
+    helpers: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -307,23 +451,31 @@ def _default_host_seeds() -> list[HostSeedConfig]:
 
 @dataclass
 class SandboxConfig:
-    """Top-level parsed sandbox YAML configuration."""
+    """Top-level parsed sandbox YAML configuration (v1 and strict v2)."""
 
     name: str
     schema_version: int = 1
     engine: str = "auto"
+    persistent_home: str | None = None
     private_basepath: str = "~/agent-private"
     init_default_project: bool = False
     install_source: str = ""
+    secrets_wait_unlock: int = 120
     host_seeds: list[HostSeedConfig] = field(default_factory=_default_host_seeds)
     capabilities: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_CAPABILITIES))
     mounts: MountsConfig = field(default_factory=MountsConfig)
     env: dict[str, str | None] = field(default_factory=dict)
+    env_files: list[EnvFileSpec] = field(default_factory=list)
     secrets: dict[str, str | None] = field(default_factory=dict)
+    general_helpers: list[str] = field(default_factory=list)
     profiles: dict[str, ProfileConfig] = field(default_factory=dict)
     hooks: HooksConfig = field(default_factory=HooksConfig)
     service: ServiceConfig = field(default_factory=ServiceConfig)
     isolated_helper: IsolatedHelperConfig = field(default_factory=IsolatedHelperConfig)
+    slices: dict[str, SliceConfig] = field(default_factory=dict)
+    targets: dict[str, TargetConfig] = field(default_factory=dict)
+    helpers: dict[str, IsolatedHelperConfig] = field(default_factory=dict)
+    services: dict[str, ServiceConfig] = field(default_factory=dict)
     wrapper: list[WrapperConfig] = field(default_factory=list)
     desktop: list[DesktopEntryConfig] = field(default_factory=list)
     config_path: Path | None = None
@@ -357,6 +509,14 @@ def merge_mounts(base: MountsConfig, extra: MountsConfig) -> MountsConfig:
     )
 
 
+def merge_env_files(base: list[EnvFileSpec], extra: list[EnvFileSpec]) -> list[EnvFileSpec]:
+    """Additively merge EnvFileSpec lists by path (later entry overrides optional flag)."""
+    by_path: dict[str, EnvFileSpec] = {ef.path: ef for ef in base}
+    for ef in extra:
+        by_path[ef.path] = ef
+    return list(by_path.values())
+
+
 def merge_capabilities(base: dict[str, bool], override: dict[str, bool]) -> dict[str, bool]:
     """Merge positive capability booleans."""
     merged = dict(DEFAULT_CAPABILITIES)
@@ -383,11 +543,137 @@ def _parse_dict_nullable(raw: dict[str, Any] | None) -> dict[str, str | None]:
     return {str(k): (None if v is None else str(v)) for k, v in raw.items()}
 
 
+def _parse_str_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw.strip()] if raw.strip() else []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return []
+
+
+def _parse_exit_status(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        vals = [str(x).strip() for x in raw if str(x).strip()]
+        return " ".join(vals) if vals else None
+    s = str(raw).strip()
+    return s or None
+
+
+def _parse_bool_or_str(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return "yes" if raw else "no"
+    s = str(raw).strip()
+    return s or None
+
+
+def _parse_unit_deps(raw: dict[str, Any] | None) -> UnitDepsConfig:
+    if not raw or not isinstance(raw, Mapping):
+        return UnitDepsConfig()
+    return UnitDepsConfig(
+        after=_parse_str_list(raw.get("after")),
+        before=_parse_str_list(raw.get("before")),
+        wants=_parse_str_list(raw.get("wants")),
+        requires=_parse_str_list(raw.get("requires")),
+        part_of=_parse_str_list(raw.get("part_of")),
+        binds_to=_parse_str_list(raw.get("binds_to")),
+        wanted_by=_parse_str_list(raw.get("wanted_by")),
+        start_limit_interval_sec=(
+            str(raw["start_limit_interval_sec"])
+            if raw.get("start_limit_interval_sec") is not None
+            else None
+        ),
+        start_limit_burst=(
+            int(raw["start_limit_burst"]) if raw.get("start_limit_burst") is not None else None
+        ),
+    )
+
+
+def _parse_systemd_knobs(
+    raw: dict[str, Any] | None, *, default_restart_sec: str | None = None
+) -> SystemdKnobsConfig:
+    if not raw or not isinstance(raw, Mapping):
+        return SystemdKnobsConfig(restart_sec=default_restart_sec)
+    return SystemdKnobsConfig(
+        type=str(raw.get("type") or "simple"),
+        restart=str(raw.get("restart") or "always"),
+        restart_sec=(
+            str(raw["restart_sec"]) if raw.get("restart_sec") is not None else default_restart_sec
+        ),
+        restart_max_delay_sec=(
+            str(raw["restart_max_delay_sec"])
+            if raw.get("restart_max_delay_sec") is not None
+            else None
+        ),
+        restart_steps=(
+            int(raw["restart_steps"]) if raw.get("restart_steps") is not None else None
+        ),
+        timeout_start_sec=(
+            str(raw["timeout_start_sec"]) if raw.get("timeout_start_sec") is not None else None
+        ),
+        timeout_stop_sec=(
+            str(raw["timeout_stop_sec"]) if raw.get("timeout_stop_sec") is not None else "30"
+        ),
+        kill_mode=str(raw.get("kill_mode") or "mixed"),
+        kill_signal=str(raw.get("kill_signal") or "SIGTERM"),
+        success_exit_status=_parse_exit_status(raw.get("success_exit_status")),
+        restart_force_exit_status=_parse_exit_status(raw.get("restart_force_exit_status")),
+        exec_start_pre=_parse_str_list(raw.get("exec_start_pre")),
+        exec_stop_post=_parse_str_list(raw.get("exec_stop_post")),
+        memory_high=str(raw["memory_high"]) if raw.get("memory_high") is not None else None,
+        memory_max=str(raw["memory_max"]) if raw.get("memory_max") is not None else None,
+        cpu_weight=int(raw["cpu_weight"]) if raw.get("cpu_weight") is not None else None,
+        runtime_directory=(
+            str(raw["runtime_directory"]) if raw.get("runtime_directory") is not None else None
+        ),
+        runtime_directory_preserve=_parse_bool_or_str(raw.get("runtime_directory_preserve")),
+        protect_proc=str(raw["protect_proc"]) if raw.get("protect_proc") is not None else None,
+        restrict_namespaces=_parse_bool_or_str(raw.get("restrict_namespaces")),
+        restrict_suidsgid=(
+            bool(raw["restrict_suidsgid"]) if raw.get("restrict_suidsgid") is not None else None
+        ),
+        memory_deny_write_execute=(
+            bool(raw["memory_deny_write_execute"])
+            if raw.get("memory_deny_write_execute") is not None
+            else None
+        ),
+        system_call_architectures=(
+            str(raw["system_call_architectures"])
+            if raw.get("system_call_architectures") is not None
+            else None
+        ),
+        umask=str(raw["umask"]) if raw.get("umask") is not None else None,
+        syslog_identifier=(
+            str(raw["syslog_identifier"]) if raw.get("syslog_identifier") is not None else None
+        ),
+    )
+
+
 def parse_yaml_config(
     data: dict[str, Any], fallback_name: str, config_path: Path | None = None
 ) -> SandboxConfig:
-    """Parse raw YAML dict into a validated SandboxConfig."""
+    """Parse raw YAML dict into a validated SandboxConfig (v1 or strict v2)."""
+    schema_version = int(data.get("schema_version", 1))
+    if schema_version not in (1, 2):
+        raise ValueError(f"Unsupported schema_version: {schema_version} (expected 1 or 2).")
+
+    if schema_version == 2:
+        if "service" in data and data["service"] is not None:
+            raise ValueError(
+                "schema_version 2 does not allow singular 'service:'; use 'services:' map."
+            )
+        if "isolated_helper" in data and data["isolated_helper"] is not None:
+            raise ValueError(
+                "schema_version 2 does not allow singular 'isolated_helper:'; use 'helpers:' map."
+            )
+
     name = str(data.get("name") or fallback_name)
+    secrets_wait_unlock = int(data.get("secrets_wait_unlock", 120))
     general = data.get("general") or {}
     caps = merge_capabilities(
         DEFAULT_CAPABILITIES,
@@ -397,7 +683,9 @@ def parse_yaml_config(
     if not mounts.extra and "mounts" not in general:
         mounts.extra = ["~/agent-shared:agent-shared", "/data/download:download"]
     env = _parse_dict_nullable(general.get("env"))
+    env_files = parse_env_files(general.get("env_files"))
     secrets = _parse_dict_nullable(general.get("secrets"))
+    general_helpers = _parse_str_list(general.get("helpers"))
 
     hooks_raw = data.get("hooks") or {}
     hooks = HooksConfig(
@@ -405,6 +693,92 @@ def parse_yaml_config(
         uninstall=[str(c) for c in (hooks_raw.get("uninstall") or [])],
         install=[str(c) for c in (hooks_raw.get("install") or [])],
     )
+
+    slices: dict[str, SliceConfig] = {}
+    for sname, sraw in (data.get("slices") or {}).items():
+        sdict = sraw if isinstance(sraw, Mapping) else {}
+        slices[str(sname)] = SliceConfig(
+            name=str(sname),
+            description=str(sdict.get("description") or ""),
+            cpu_weight=int(sdict["cpu_weight"]) if sdict.get("cpu_weight") is not None else None,
+            memory_high=str(sdict["memory_high"]) if sdict.get("memory_high") is not None else None,
+            memory_max=str(sdict["memory_max"]) if sdict.get("memory_max") is not None else None,
+            tasks_max=str(sdict["tasks_max"]) if sdict.get("tasks_max") is not None else None,
+            io_weight=int(sdict["io_weight"]) if sdict.get("io_weight") is not None else None,
+        )
+
+    targets: dict[str, TargetConfig] = {}
+    for tname, traw in (data.get("targets") or {}).items():
+        tdict = traw if isinstance(traw, Mapping) else {}
+        targets[str(tname)] = TargetConfig(
+            name=str(tname),
+            description=str(tdict.get("description") or ""),
+            wants=_parse_str_list(tdict.get("wants")),
+            requires=_parse_str_list(tdict.get("requires")),
+            after=_parse_str_list(tdict.get("after")),
+            before=_parse_str_list(tdict.get("before")),
+            part_of=_parse_str_list(tdict.get("part_of")),
+            wanted_by=_parse_str_list(tdict.get("wanted_by")),
+            startup_delay=(
+                str(tdict["startup_delay"]).strip()
+                if tdict.get("startup_delay") is not None and str(tdict["startup_delay"]).strip()
+                else None
+            ),
+        )
+
+    helpers: dict[str, IsolatedHelperConfig] = {}
+    for hname, hraw in (data.get("helpers") or {}).items():
+        if not isinstance(hraw, Mapping):
+            continue
+        helpers[str(hname)] = IsolatedHelperConfig(
+            name=str(hname),
+            enabled=bool(hraw.get("enabled", True)),
+            description=str(hraw.get("description") or ""),
+            cmd=str(hraw.get("cmd") or ""),
+            args=[str(a) for a in (hraw.get("args") or [])],
+            workdir=str(hraw["workdir"]) if hraw.get("workdir") else None,
+            slice=_normalize_unit_name(str(hraw["slice"]), ".slice")
+            if hraw.get("slice")
+            else None,
+            expose_sockets=list(hraw.get("expose_sockets") or []),
+            mounts=_parse_mounts(hraw.get("mounts")),
+            env=_parse_dict_nullable(hraw.get("env")),
+            env_files=parse_env_files(hraw.get("env_files")),
+            secrets=_parse_dict_nullable(hraw.get("secrets")),
+            secrets_wait_unlock=int(hraw.get("secrets_wait_unlock", secrets_wait_unlock)),
+            unit=_parse_unit_deps(hraw.get("unit")),
+            systemd=_parse_systemd_knobs(hraw.get("systemd"), default_restart_sec="5"),
+        )
+
+    services: dict[str, ServiceConfig] = {}
+    for svc_name, sraw in (data.get("services") or {}).items():
+        if not isinstance(sraw, Mapping):
+            continue
+        if schema_version == 2 and sraw.get("sidecars"):
+            raise ValueError(
+                f"Service '{svc_name}': schema_version 2 does not allow 'sidecars:'; "
+                "declare each daemon as its own entry under 'services:'."
+            )
+        services[str(svc_name)] = ServiceConfig(
+            name=str(svc_name),
+            enabled=bool(sraw.get("enabled", True)),
+            description=str(sraw.get("description") or ""),
+            cmd=str(sraw.get("cmd") or ""),
+            args=[str(a) for a in (sraw.get("args") or [])],
+            workdir=str(sraw["workdir"]) if sraw.get("workdir") else None,
+            slice=_normalize_unit_name(str(sraw["slice"]), ".slice")
+            if sraw.get("slice")
+            else None,
+            helpers=_parse_str_list(sraw.get("helpers")),
+            capabilities={str(k): bool(v) for k, v in (sraw.get("capabilities") or {}).items()},
+            mounts=_parse_mounts(sraw.get("mounts")),
+            env=_parse_dict_nullable(sraw.get("env")),
+            env_files=parse_env_files(sraw.get("env_files")),
+            secrets=_parse_dict_nullable(sraw.get("secrets")),
+            secrets_wait_unlock=int(sraw.get("secrets_wait_unlock", secrets_wait_unlock)),
+            unit=_parse_unit_deps(sraw.get("unit")),
+            systemd=_parse_systemd_knobs(sraw.get("systemd"), default_restart_sec="5"),
+        )
 
     svc_raw = data.get("service") or {}
     sidecars: list[SidecarConfig] = []
@@ -420,26 +794,46 @@ def parse_yaml_config(
                 )
             )
     service = ServiceConfig(
+        name=name,
         enabled=bool(svc_raw.get("enabled", False)),
+        description=str(svc_raw.get("description") or ""),
         cmd=str(svc_raw.get("cmd") or "sleep"),
         args=[str(a) for a in (svc_raw.get("args") or (["10"] if not svc_raw.get("cmd") else []))],
         workdir=str(svc_raw["workdir"]) if svc_raw.get("workdir") else None,
+        slice=_normalize_unit_name(str(svc_raw["slice"]), ".slice")
+        if svc_raw.get("slice")
+        else None,
+        helpers=_parse_str_list(svc_raw.get("helpers")),
         capabilities={str(k): bool(v) for k, v in (svc_raw.get("capabilities") or {}).items()},
         mounts=_parse_mounts(svc_raw.get("mounts")),
         env=_parse_dict_nullable(svc_raw.get("env")),
+        env_files=parse_env_files(svc_raw.get("env_files")),
         secrets=_parse_dict_nullable(svc_raw.get("secrets")),
+        secrets_wait_unlock=int(svc_raw.get("secrets_wait_unlock", secrets_wait_unlock)),
+        unit=_parse_unit_deps(svc_raw.get("unit")),
+        systemd=_parse_systemd_knobs(svc_raw.get("systemd")),
         sidecars=sidecars,
     )
 
     hlp_raw = data.get("isolated_helper") or {}
     isolated_helper = IsolatedHelperConfig(
+        name=f"{name}-helper",
         enabled=bool(hlp_raw.get("enabled", False)),
+        description=str(hlp_raw.get("description") or ""),
         cmd=str(hlp_raw.get("cmd") or ""),
         args=[str(a) for a in (hlp_raw.get("args") or [])],
+        workdir=str(hlp_raw["workdir"]) if hlp_raw.get("workdir") else None,
+        slice=_normalize_unit_name(str(hlp_raw["slice"]), ".slice")
+        if hlp_raw.get("slice")
+        else None,
         expose_sockets=list(hlp_raw.get("expose_sockets") or []),
         mounts=_parse_mounts(hlp_raw.get("mounts")),
         env=_parse_dict_nullable(hlp_raw.get("env")),
+        env_files=parse_env_files(hlp_raw.get("env_files")),
         secrets=_parse_dict_nullable(hlp_raw.get("secrets")),
+        secrets_wait_unlock=int(hlp_raw.get("secrets_wait_unlock", secrets_wait_unlock)),
+        unit=_parse_unit_deps(hlp_raw.get("unit")),
+        systemd=_parse_systemd_knobs(hlp_raw.get("systemd"), default_restart_sec="5"),
     )
 
     profiles: dict[str, ProfileConfig] = {}
@@ -449,8 +843,27 @@ def parse_yaml_config(
                 capabilities={str(k): bool(v) for k, v in (praw.get("capabilities") or {}).items()},
                 mounts=_parse_mounts(praw.get("mounts")),
                 env=_parse_dict_nullable(praw.get("env")),
+                env_files=parse_env_files(praw.get("env_files")),
                 secrets=_parse_dict_nullable(praw.get("secrets")),
+                helpers=_parse_str_list(praw.get("helpers")),
             )
+
+    if schema_version == 2:
+        for h_ref in general_helpers:
+            if h_ref not in helpers:
+                raise ValueError(f"general.helpers references unknown helper '{h_ref}'.")
+        for s_id, s_cfg in services.items():
+            for h_ref in s_cfg.helpers:
+                if h_ref not in helpers:
+                    raise ValueError(
+                        f"services.{s_id}.helpers references unknown helper '{h_ref}'."
+                    )
+        for p_id, p_cfg in profiles.items():
+            for h_ref in p_cfg.helpers:
+                if h_ref not in helpers:
+                    raise ValueError(
+                        f"profiles.{p_id}.helpers references unknown helper '{h_ref}'."
+                    )
 
     wrapper: list[WrapperConfig] = []
     for w in data.get("wrapper") or data.get("binaries") or []:
@@ -520,20 +933,30 @@ def parse_yaml_config(
 
     return SandboxConfig(
         name=name,
-        schema_version=int(data.get("schema_version", 1)),
+        schema_version=schema_version,
         engine=str(data.get("engine") or "auto"),
+        persistent_home=(
+            str(data["persistent_home"]) if data.get("persistent_home") else None
+        ),
         private_basepath=str(data.get("private_basepath") or "~/agent-private"),
         init_default_project=bool(data.get("init_default_project", False)),
         install_source=str(data.get("install_source") or ""),
+        secrets_wait_unlock=secrets_wait_unlock,
         host_seeds=host_seeds,
         capabilities=caps,
         mounts=mounts,
         env=env,
+        env_files=env_files,
         secrets=secrets,
+        general_helpers=general_helpers,
         profiles=profiles,
         hooks=hooks,
         service=service,
         isolated_helper=isolated_helper,
+        slices=slices,
+        targets=targets,
+        helpers=helpers,
+        services=services,
         wrapper=wrapper,
         desktop=desktop,
         config_path=config_path,
@@ -664,33 +1087,54 @@ class KeystoreLockedError(RuntimeError):
 class SecretResolver:
     """In-memory KeePassXC / env / cmd secret resolver (adopts kpxc-secret natively)."""
 
-    def __init__(self, kpxc_socket: str | None = None, kpxc_config: str | None = None) -> None:
+    def __init__(
+        self,
+        kpxc_socket: str | None = None,
+        kpxc_config: str | None = None,
+        wait_unlock_s: float = 0.0,
+        poll_interval_s: float = 2.0,
+    ) -> None:
         self._socket = kpxc_socket
         self._config = kpxc_config
+        self._wait_unlock_s = max(0.0, float(wait_unlock_s))
+        self._poll_interval_s = max(0.05, float(poll_interval_s))
 
-    def find_socket(self) -> str:
-        """Locate the KeePassXC BrowserServer UNIX socket."""
-        if self._socket and _is_socket(self._socket):
-            return self._socket
-        env_sock = os.environ.get("KEEPASSXC_BROWSER_SOCKET_PATH", "")
-        if env_sock and _is_socket(env_sock):
-            return env_sock
-        uid = host_uid()
-        user = os.environ.get("USER") or str(uid)
-        candidates = [
-            f"/run/user/{uid}/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer",
-            f"/run/user/{uid}/org.keepassxc.KeePassXC.BrowserServer",
-            f"/tmp/keepassxc-{user}.socket",
-        ]
-        for sock in candidates:
-            if _is_socket(sock):
-                return sock
-        for match in glob.glob(f"/run/user/{uid}/**/*BrowserServer*", recursive=True):
-            if _is_socket(match):
-                return match
-        raise RuntimeError(
-            "KeePassXC BrowserServer socket not found. Is KeePassXC running with Browser Integration enabled?"
-        )
+    def find_socket(self, *, wait_s: float | None = None) -> str:
+        """Locate the KeePassXC BrowserServer UNIX socket (optionally polling until wait_s)."""
+        timeout = self._wait_unlock_s if wait_s is None else max(0.0, float(wait_s))
+        deadline = time.monotonic() + timeout
+        warned = False
+        while True:
+            if self._socket and _is_socket(self._socket):
+                return self._socket
+            env_sock = os.environ.get("KEEPASSXC_BROWSER_SOCKET_PATH", "")
+            if env_sock and _is_socket(env_sock):
+                return env_sock
+            uid = host_uid()
+            user = os.environ.get("USER") or str(uid)
+            candidates = [
+                f"/run/user/{uid}/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer",
+                f"/run/user/{uid}/org.keepassxc.KeePassXC.BrowserServer",
+                f"/tmp/keepassxc-{user}.socket",
+            ]
+            for sock in candidates:
+                if _is_socket(sock):
+                    return sock
+            for match in glob.glob(f"/run/user/{uid}/**/*BrowserServer*", recursive=True):
+                if _is_socket(match):
+                    return match
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    "KeePassXC BrowserServer socket not found. Is KeePassXC running with Browser Integration enabled?"
+                )
+            if not warned:
+                print(
+                    f"Waiting up to {int(timeout)}s for KeePassXC BrowserServer socket...",
+                    file=sys.stderr,
+                )
+                warned = True
+            time.sleep(min(self._poll_interval_s, remaining))
 
     @staticmethod
     def dedicated_config_path() -> Path:
@@ -776,8 +1220,10 @@ class SecretResolver:
         return any(
             pat in low
             for pat in (
+                "databasenotopened",
                 "database not opened",
                 "database is locked",
+                "datenbank nicht geöffnet",
                 "not unlocked",
                 "locked",
                 "failed to get database hash",
@@ -801,29 +1247,76 @@ class SecretResolver:
         if res.returncode == 0:
             return res
         err_msg = res.stderr.strip() or res.stdout.strip()
-        if self._is_locked_error(err_msg):
-            can_prompt = sys.stdin.isatty() or bool(
-                os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        if not self._is_locked_error(err_msg):
+            return res
+
+        no_unlock = os.environ.get("SANDBOX_SECRET_NO_UNLOCK") == "1"
+        can_prompt = sys.stdin.isatty() or bool(
+            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        )
+        if self._wait_unlock_s > 0:
+            deadline = time.monotonic() + self._wait_unlock_s
+            prompted = False
+            print(
+                f"Warning: KeePassXC database is locked while resolving '{target}'. "
+                f"Waiting up to {int(self._wait_unlock_s)}s for unlock...",
+                file=sys.stderr,
             )
-            if can_prompt and os.environ.get("SANDBOX_SECRET_NO_UNLOCK") != "1":
-                print(
-                    f"Warning: KeePassXC database is locked while resolving '{target}'. Requesting unlock (waiting up to 30s)...",
-                    file=sys.stderr,
-                )
-                retry = subprocess.run(
-                    [*base_args, "--unlock", "30,1000", *sub_args],
-                    input=cred_input,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if retry.returncode == 0:
-                    return retry
-                err_msg = retry.stderr.strip() or retry.stdout.strip()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if not prompted and not no_unlock:
+                    prompted = True
+                    wait_secs = max(1, min(15, int(remaining)))
+                    retry = subprocess.run(
+                        [*base_args, "--unlock", f"{wait_secs},1000", *sub_args],
+                        input=cred_input,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if retry.returncode == 0:
+                        return retry
+                    err_msg = retry.stderr.strip() or retry.stdout.strip()
+                    if not self._is_locked_error(err_msg):
+                        return retry
+                else:
+                    time.sleep(min(self._poll_interval_s, max(0.0, deadline - time.monotonic())))
+                    retry = subprocess.run(
+                        [*base_args, *sub_args],
+                        input=cred_input,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if retry.returncode == 0:
+                        return retry
+                    err_msg = retry.stderr.strip() or retry.stdout.strip()
+                    if not self._is_locked_error(err_msg):
+                        return retry
             raise KeystoreLockedError(
-                f"KeePassXC database is locked while resolving '{target}'. Unlock KeePassXC and retry. ({err_msg})"
+                f"KeePassXC database remained locked after {int(self._wait_unlock_s)}s while resolving '{target}'. ({err_msg})"
             )
-        return res
+
+        if can_prompt and not no_unlock:
+            print(
+                f"Warning: KeePassXC database is locked while resolving '{target}'. Requesting unlock (waiting up to 30s)...",
+                file=sys.stderr,
+            )
+            retry = subprocess.run(
+                [*base_args, "--unlock", "30,1000", *sub_args],
+                input=cred_input,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if retry.returncode == 0:
+                return retry
+            err_msg = retry.stderr.strip() or retry.stdout.strip()
+        raise KeystoreLockedError(
+            f"KeePassXC database is locked while resolving '{target}'. Unlock KeePassXC and retry. ({err_msg})"
+        )
 
     @classmethod
     def parse_kpxc_spec(cls, uri: str) -> tuple[str, str, str, str]:
@@ -992,6 +1485,22 @@ class SecretResolver:
 
     def resolve_map(self, secrets: dict[str, str]) -> dict[str, str]:
         """Resolve a dict of ENV_VAR -> URI into ENV_VAR -> plaintext value."""
+        if not secrets:
+            return {}
+        if self._wait_unlock_s > 0 and any(
+            self.normalize_uri(v).startswith("kpxc://") for v in secrets.values()
+        ):
+            lock_dir = (
+                Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}") / "sandbox-ctl"
+            )
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = lock_dir / ".kpxc-unlock.lock"
+            with open(lock_file, "a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    return {k: self.resolve(v) for k, v in secrets.items()}
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
         return {k: self.resolve(v) for k, v in secrets.items()}
 
 
@@ -1009,6 +1518,8 @@ class EffectiveProfile:
     expose_sockets: list[MountSpec]
     env: dict[str, str]
     secrets: dict[str, str]
+    env_files: list[EnvFileSpec] = field(default_factory=list)
+    systemd_knobs: SystemdKnobsConfig = field(default_factory=SystemdKnobsConfig)
     static_service: bool = False
     all_access: bool = False
     sudo_enabled: bool = False
@@ -1033,6 +1544,7 @@ def build_effective_profile(
     *,
     profile_name: str | None = None,
     for_service: bool = False,
+    service_name: str | None = None,
     cap_overrides: dict[str, bool] | None = None,
     cli_mounts: list[str] | None = None,
     cli_secrets: dict[str, str] | None = None,
@@ -1043,26 +1555,43 @@ def build_effective_profile(
 ) -> EffectiveProfile:
     """Merge defaults -> general -> (service | named profile) -> CLI flags."""
     home = host_home()
-    persistent_home = str(Path(home) / ".local" / "sandbox" / cfg.name)
+    persistent_home = (
+        resolve_path(cfg.persistent_home)
+        if cfg.persistent_home
+        else str(Path(home) / ".local" / "sandbox" / cfg.name)
+    )
     priv_base = resolve_path(cfg.private_basepath)
     work_dir = str(Path(priv_base) / cfg.name)
 
     caps = dict(cfg.capabilities)
     mounts = copy.deepcopy(cfg.mounts)
     env = merge_env({}, cfg.env)
+    env_files = list(cfg.env_files)
     secrets = merge_env({}, cfg.secrets)
+    active_helpers: list[str] = list(cfg.general_helpers)
+    sd_knobs = SystemdKnobsConfig()
 
     if cfg.install_source:
         env.setdefault("LAUNCHER_INSTALL_SOURCE", cfg.install_source)
 
-    if for_service:
-        caps = merge_capabilities(caps, cfg.service.capabilities)
-        mounts = merge_mounts(mounts, cfg.service.mounts)
-        env = merge_env(env, cfg.service.env)
-        secrets = merge_env(secrets, cfg.service.secrets)
-        if not cfg.service.capabilities.get("wayland", False):
+    is_service = for_service or service_name is not None
+    if is_service:
+        if service_name is not None:
+            if service_name not in cfg.services:
+                raise ValueError(f"Service '{service_name}' not found in '{cfg.name}' config.")
+            svc = cfg.services[service_name]
+        else:
+            svc = cfg.service
+        caps = merge_capabilities(caps, svc.capabilities)
+        mounts = merge_mounts(mounts, svc.mounts)
+        env = merge_env(env, svc.env)
+        env_files = merge_env_files(env_files, svc.env_files)
+        secrets = merge_env(secrets, svc.secrets)
+        active_helpers = _dedup_list(active_helpers + list(svc.helpers))
+        sd_knobs = svc.systemd
+        if not svc.capabilities.get("wayland", False):
             caps["wayland"] = False
-        if not cfg.service.capabilities.get("x11", False):
+        if not svc.capabilities.get("x11", False):
             caps["x11"] = False
     elif profile_name:
         if profile_name not in cfg.profiles:
@@ -1071,7 +1600,9 @@ def build_effective_profile(
         caps = merge_capabilities(caps, prof.capabilities)
         mounts = merge_mounts(mounts, prof.mounts)
         env = merge_env(env, prof.env)
+        env_files = merge_env_files(env_files, prof.env_files)
         secrets = merge_env(secrets, prof.secrets)
+        active_helpers = _dedup_list(active_helpers + list(prof.helpers))
 
     if cap_overrides:
         caps = merge_capabilities(caps, cap_overrides)
@@ -1088,7 +1619,13 @@ def build_effective_profile(
     env = expanded_env
 
     expose_sockets: list[MountSpec] = []
-    if cfg.isolated_helper.enabled:
+    if cfg.schema_version >= 2:
+        for h_id in active_helpers:
+            hlp = cfg.helpers.get(h_id)
+            if hlp and hlp.enabled:
+                for sock_item in hlp.expose_sockets:
+                    expose_sockets.append(parse_extra_mount(sock_item, env))
+    elif cfg.isolated_helper.enabled:
         for sock_item in cfg.isolated_helper.expose_sockets:
             expose_sockets.append(parse_extra_mount(sock_item, env))
 
@@ -1103,10 +1640,12 @@ def build_effective_profile(
         expose_sockets=expose_sockets,
         env=env,
         secrets=secrets,
-        static_service=for_service,
+        env_files=env_files,
+        systemd_knobs=sd_knobs,
+        static_service=is_service,
         all_access=all_access,
         sudo_enabled=sudo_enabled,
-        session_mode=session_mode or ("service" if for_service else "exec"),
+        session_mode=session_mode or ("service" if is_service else "exec"),
     )
 
 
@@ -1197,12 +1736,19 @@ def build_systemd_properties(
     private_basepath: str,
     resolved_secrets: dict[str, str] | None = None,
 ) -> list[str]:
-    """Build systemd unit / systemd-run -p property strings."""
+    """Build systemd unit / systemd-run -p property strings.
+
+    Note: resolved_secrets are NEVER emitted into systemd-run cmdline properties
+    (preventing /proc/<pid>/cmdline leaks); run_sandbox passes them via
+    value-less `--setenv=KEY` + child process env.
+    """
     home = host_home()
     host_run = f"/run/user/{host_uid()}"
     xdg_run = os.environ.get("XDG_RUNTIME_DIR") or host_run
     caps = profile.capabilities
     static = profile.static_service
+    knobs = profile.systemd_knobs
+    secret_keys = set(resolved_secrets.keys()) if (resolved_secrets and not static) else set()
 
     props = [
         "NoNewPrivileges=yes",
@@ -1227,16 +1773,23 @@ def build_systemd_properties(
     props.append(f"Environment=PATH={cur_path}")
 
     for k, v in profile.env.items():
+        if k in secret_keys:
+            continue
         props.append(f"Environment={k}={v}")
     if not static:
         for k, v in os.environ.items():
-            if k not in profile.env and k.startswith(("OMP_", "LIFEOS_")):
+            if k not in profile.env and k not in secret_keys and k.startswith(("OMP_", "LIFEOS_")):
                 props.append(f"Environment={k}={v}")
-    if resolved_secrets and not static:
-        for k, v in resolved_secrets.items():
-            props.append(f"Environment={k}={v}")
+
+    for ef in profile.env_files:
+        resolved_ef = resolve_path(ef.path, profile.env)
+        prefix = "-" if ef.optional else ""
+        props.append(f"EnvironmentFile={prefix}{resolved_ef}")
 
     props.append(f"BindPaths={profile.work_dir}:{profile.work_dir}")
+
+    if not caps.get("network", True):
+        props.append("PrivateNetwork=yes")
 
     if caps.get("hardware", True):
         props.append("PrivateDevices=no")
@@ -1246,6 +1799,13 @@ def build_systemd_properties(
             props.append("BindPaths=/dev/kvm:/dev/kvm")
 
     props.append("PrivateIPC=no" if caps.get("ipc_share", False) else "PrivateIPC=yes")
+
+    restrict_suid = (
+        "yes" if knobs.restrict_suidsgid else "no"
+        if knobs.restrict_suidsgid is not None
+        else "no"
+    )
+    umask_val = knobs.umask or "0077"
     props.extend(
         [
             "ProtectKernelTunables=yes",
@@ -1255,14 +1815,34 @@ def build_systemd_properties(
             "ProtectClock=yes",
             "ProtectHostname=yes",
             "LockPersonality=yes",
-            "RestrictSUIDSGID=no",
+            f"RestrictSUIDSGID={restrict_suid}",
             "KeyringMode=private",
             "RestrictRealtime=yes",
-            "UMask=0077",
+            f"UMask={umask_val}",
             "LimitSTACK=infinity",
             "TasksMax=infinity",
         ]
     )
+    if knobs.protect_proc:
+        props.append(f"ProtectProc={knobs.protect_proc}")
+    if knobs.restrict_namespaces:
+        props.append(f"RestrictNamespaces={knobs.restrict_namespaces}")
+    if knobs.memory_deny_write_execute is not None:
+        props.append(
+            f"MemoryDenyWriteExecute={'yes' if knobs.memory_deny_write_execute else 'no'}"
+        )
+    if knobs.system_call_architectures:
+        props.append(f"SystemCallArchitectures={knobs.system_call_architectures}")
+    if knobs.memory_high:
+        props.append(f"MemoryHigh={knobs.memory_high}")
+    if knobs.memory_max:
+        props.append(f"MemoryMax={knobs.memory_max}")
+    if knobs.cpu_weight is not None:
+        props.append(f"CPUWeight={knobs.cpu_weight}")
+    if knobs.runtime_directory:
+        props.append(f"RuntimeDirectory={knobs.runtime_directory}")
+    if knobs.runtime_directory_preserve:
+        props.append(f"RuntimeDirectoryPreserve={knobs.runtime_directory_preserve}")
 
     display = os.environ.get("DISPLAY", "")
     xauth = os.environ.get("XAUTHORITY", "")
@@ -1365,9 +1945,11 @@ def build_systemd_properties(
 
     for item in profile.mounts.extra:
         spec = parse_extra_mount(item, profile.env)
-        _ensure_mount_target(spec.src, spec.dst, profile.persistent_home, create_host=not spec.ro)
+        should_create = (not spec.ro) if spec.create is None else spec.create
+        _ensure_mount_target(spec.src, spec.dst, profile.persistent_home, create_host=should_create)
         key = "BindReadOnlyPaths" if spec.ro else "BindPaths"
-        props.append(f"{key}={spec.src}:{spec.dst}")
+        opt_prefix = "-" if spec.optional else ""
+        props.append(f"{key}={opt_prefix}{spec.src}:{spec.dst}")
 
     return props
 
@@ -1378,11 +1960,17 @@ def build_bwrap_args(
     private_basepath: str,
     resolved_secrets: dict[str, str] | None = None,
 ) -> list[str]:
-    """Build bubblewrap (bwrap) CLI arguments."""
+    """Build bubblewrap (bwrap) CLI arguments.
+
+    Note: resolved_secrets are NEVER placed on the bwrap command line
+    (preventing /proc/<pid>/cmdline leaks); run_sandbox injects them via
+    the bwrap child process environment (inherited by the sandboxed process).
+    """
     home = host_home()
     host_run = f"/run/user/{host_uid()}"
     xdg_run = os.environ.get("XDG_RUNTIME_DIR") or host_run
     caps = profile.capabilities
+    secret_keys = set(resolved_secrets.keys()) if resolved_secrets else set()
 
     args: list[str] = [
         "--die-with-parent",
@@ -1429,10 +2017,9 @@ def build_bwrap_args(
     args.extend(["--setenv", "PATH", cur_path])
 
     for k, v in profile.env.items():
+        if k in secret_keys:
+            continue
         args.extend(["--setenv", k, v])
-    if resolved_secrets:
-        for k, v in resolved_secrets.items():
-            args.extend(["--setenv", k, v])
 
     if caps.get("hardware", True):
         args.extend(["--dev-bind", "/dev", "/dev"])
@@ -1465,7 +2052,8 @@ def build_bwrap_args(
             args.append("--unshare-ipc")
         if not pid_share:
             args.append("--unshare-pid")
-    args.append("--share-net")
+    if caps.get("network", True):
+        args.append("--share-net")
 
     display = os.environ.get("DISPLAY", "")
     xauth = os.environ.get("XAUTHORITY", "")
@@ -1548,6 +2136,9 @@ def build_bwrap_args(
         )
 
     for sock_spec in profile.expose_sockets:
+        sdir = os.path.dirname(sock_spec.dst)
+        if sdir and sdir not in ("/", "."):
+            args.extend(["--dir", sdir])
         flag = "--ro-bind-try" if sock_spec.ro else "--bind-try"
         args.extend([flag, sock_spec.src, sock_spec.dst])
 
@@ -1566,8 +2157,12 @@ def build_bwrap_args(
 
     for item in profile.mounts.extra:
         spec = parse_extra_mount(item, profile.env)
-        _ensure_mount_target(spec.src, spec.dst, profile.persistent_home, create_host=not spec.ro)
-        flag = "--ro-bind" if spec.ro else "--bind"
+        should_create = (not spec.ro) if spec.create is None else spec.create
+        _ensure_mount_target(spec.src, spec.dst, profile.persistent_home, create_host=should_create)
+        if spec.optional:
+            flag = "--ro-bind-try" if spec.ro else "--bind-try"
+        else:
+            flag = "--ro-bind" if spec.ro else "--bind"
         args.extend([flag, spec.src, spec.dst])
 
     args.extend(["--chdir", target_cwd])
@@ -1622,6 +2217,7 @@ def run_sandbox(
     cmd: list[str],
     *,
     resolve_secrets: bool = True,
+    pipe_mode: bool | None = None,
 ) -> int:
     """Execute cmd inside the configured sandbox engine (systemd-run or bwrap)."""
     initialize_sandbox(profile)
@@ -1647,65 +2243,198 @@ def run_sandbox(
         return 1
     target_cwd = resolve_target_cwd(profile, cfg.private_basepath)
 
+    sub_env = dict(os.environ)
+    if resolved_secrets:
+        sub_env.update(resolved_secrets)
+
     if engine == "systemd":
         props = build_systemd_properties(
             profile, target_cwd, cfg.private_basepath, resolved_secrets
         )
+        use_pipe = (
+            pipe_mode
+            if pipe_mode is not None
+            else not (sys.stdin.isatty() and sys.stdout.isatty())
+        )
+        io_flag = "--pipe" if use_pipe else "--pty"
         full_cmd = [
             "systemd-run",
             "--user",
-            "--pty",
+            io_flag,
             "--wait",
             "--collect",
             "--quiet",
             "-p",
             "Type=exec",
         ]
+        for k in sorted(resolved_secrets):
+            full_cmd.append(f"--setenv={k}")
         for prop in props:
             full_cmd.extend(["-p", prop])
         full_cmd.append("--")
         full_cmd.extend(cmd)
-        return subprocess.run(full_cmd, check=False).returncode
+        return subprocess.run(full_cmd, env=sub_env, check=False).returncode
 
     if not shutil.which("bwrap"):
         print("Error: bubblewrap (bwrap) is not installed or not in PATH.", file=sys.stderr)
         return 1
     bwrap_args = build_bwrap_args(profile, target_cwd, cfg.private_basepath, resolved_secrets)
-    return subprocess.run(["bwrap", *bwrap_args, "--", *cmd], check=False).returncode
+    return subprocess.run(["bwrap", *bwrap_args, "--", *cmd], env=sub_env, check=False).returncode
 
 
-def render_secrets_unit(cfg: SandboxConfig) -> str:
-    """Render ~/.config/systemd/user/<name>-secrets.service (host oneshot KeePassXC loader)."""
-    launcher_bin = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
-    exec_start = shlex.join([launcher_bin, "secret-export", cfg.name])
-    return (
-        f"[Unit]\n"
-        f"Description=Host KeePassXC Secrets Loader - {cfg.name}\n"
-        f"Before={cfg.name}.service\n\n"
-        f"[Service]\n"
-        f"Type=oneshot\n"
-        f"ExecStart={exec_start}\n"
-        f"StandardOutput=journal\n"
-        f"StandardError=journal\n"
-        f"SyslogIdentifier={cfg.name}-secrets\n"
+def _unit_manifest_path(app_name: str) -> Path:
+    """Return path to JSON manifest tracking generated systemd units for app_name."""
+    return systemd_user_dir() / f".sandbox-ctl-{app_name}.units.json"
+
+
+def _load_unit_manifest(app_name: str) -> dict[str, list[str]]:
+    p = _unit_manifest_path(app_name)
+    if not p.is_file():
+        return {"units": [], "desktops": [], "runtime_envs": []}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {
+                "units": [str(x) for x in (raw.get("units") or [])],
+                "desktops": [str(x) for x in (raw.get("desktops") or [])],
+                "runtime_envs": [str(x) for x in (raw.get("runtime_envs") or [])],
+            }
+    except Exception:
+        pass
+    return {"units": [], "desktops": [], "runtime_envs": []}
+
+
+def _save_unit_manifest(
+    app_name: str, units: list[str], desktops: list[str], runtime_envs: list[str]
+) -> None:
+    p = _unit_manifest_path(app_name)
+    p.write_text(
+        json.dumps(
+            {
+                "units": sorted(set(units)),
+                "desktops": sorted(set(desktops)),
+                "runtime_envs": sorted(set(runtime_envs)),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
     )
 
 
-def render_service_unit(cfg: SandboxConfig) -> str:
-    """Render ~/.config/systemd/user/<name>.service with optional secrets & isolated_helper."""
-    profile = build_effective_profile(cfg, for_service=True)
-    workdir = resolve_path(cfg.service.workdir or profile.work_dir, profile.env)
+def _format_dep_lines(directive: str, items: list[str]) -> list[str]:
+    clean = _dedup_list([x.strip() for x in items if x.strip()])
+    return [f"{directive}={item}" for item in clean]
+
+
+def render_slice_unit(sl: SliceConfig) -> str:
+    """Render ~/.config/systemd/user/<name>.slice."""
+    desc = sl.description or f"Sandbox Slice - {sl.name}"
+    lines = ["[Unit]", f"Description={desc}", "", "[Slice]"]
+    if sl.cpu_weight is not None:
+        lines.append(f"CPUWeight={sl.cpu_weight}")
+    if sl.memory_high:
+        lines.append(f"MemoryHigh={sl.memory_high}")
+    if sl.memory_max:
+        lines.append(f"MemoryMax={sl.memory_max}")
+    if sl.tasks_max:
+        lines.append(f"TasksMax={sl.tasks_max}")
+    if sl.io_weight is not None:
+        lines.append(f"IOWeight={sl.io_weight}")
+    return "\n".join(lines) + "\n"
+
+
+def render_target_unit(tgt: TargetConfig) -> str:
+    """Render ~/.config/systemd/user/<name>.target."""
+    desc = tgt.description or f"Sandbox Target - {tgt.name}"
+    lines = ["[Unit]", f"Description={desc}"]
+    lines.extend(_format_dep_lines("Wants", tgt.wants))
+    lines.extend(_format_dep_lines("Requires", tgt.requires))
+    lines.extend(_format_dep_lines("After", tgt.after))
+    lines.extend(_format_dep_lines("Before", tgt.before))
+    lines.extend(_format_dep_lines("PartOf", tgt.part_of))
+    if tgt.wanted_by:
+        lines.extend(["", "[Install]", *_format_dep_lines("WantedBy", tgt.wanted_by)])
+    return "\n".join(lines) + "\n"
+
+
+def render_target_timer_unit(tgt: TargetConfig) -> str:
+    """Render ~/.config/systemd/user/<name>.timer for delayed boot activation."""
+    desc = tgt.description or f"Sandbox Startup Timer - {tgt.name}"
+    delay = tgt.startup_delay or "60s"
+    return (
+        f"[Unit]\n"
+        f"Description=Delayed Boot Timer - {desc}\n\n"
+        f"[Timer]\n"
+        f"OnActiveSec={delay}\n"
+        f"Unit={tgt.name}.target\n"
+        f"AccuracySec=5s\n\n"
+        f"[Install]\n"
+        f"WantedBy=timers.target\n"
+    )
+
+
+def render_secrets_unit(
+    cfg: SandboxConfig,
+    *,
+    unit_name: str | None = None,
+    service_name: str | None = None,
+    helper_name: str | None = None,
+    wait_unlock: int | None = None,
+) -> str:
+    """Render ~/.config/systemd/user/<unit>-secrets.service (host oneshot KeePassXC loader)."""
+    target_unit = unit_name or service_name or helper_name or cfg.name
+    wait_s = cfg.secrets_wait_unlock if wait_unlock is None else int(wait_unlock)
+    launcher_bin = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
+    cmd_parts = [launcher_bin, "secret-export", cfg.name]
+    if service_name:
+        cmd_parts.extend(["--service", service_name])
+    elif helper_name:
+        cmd_parts.extend(["--helper", helper_name])
+    if wait_s > 0:
+        cmd_parts.extend(["--wait-unlock", str(wait_s)])
+    exec_start = shlex.join(cmd_parts)
+    timeout_start = max(90, wait_s + 60)
+    return (
+        f"[Unit]\n"
+        f"Description=Host KeePassXC Secrets Loader - {target_unit}\n"
+        f"Before={target_unit}.service\n\n"
+        f"[Service]\n"
+        f"Type=oneshot\n"
+        f"TimeoutStartSec={timeout_start}\n"
+        f"ExecStart={exec_start}\n"
+        f"StandardOutput=journal\n"
+        f"StandardError=journal\n"
+        f"SyslogIdentifier={target_unit}-secrets\n"
+    )
+
+
+def render_service_unit(cfg: SandboxConfig, service_name: str | None = None) -> str:
+    """Render ~/.config/systemd/user/<unit>.service (supports v1 single and v2 multi-service)."""
+    if service_name is not None:
+        svc = cfg.services[service_name]
+        unit_id = service_name
+        profile = build_effective_profile(cfg, service_name=service_name)
+    else:
+        svc = cfg.service
+        unit_id = cfg.name
+        profile = build_effective_profile(cfg, for_service=True)
+
+    workdir = resolve_path(svc.workdir or profile.work_dir, profile.env)
     props = build_systemd_properties(profile, workdir, cfg.private_basepath)
+    knobs = svc.systemd
+    deps = svc.unit
 
     main_parts = [
-        resolve_path(cfg.service.cmd, profile.env),
-        *[resolve_path(a, profile.env) for a in cfg.service.args],
+        resolve_path(svc.cmd, profile.env),
+        *[resolve_path(a, profile.env) for a in svc.args],
     ]
 
-    if cfg.service.sidecars:
+    sidecar_has_secrets = any(bool(merge_env({}, sc.secrets)) for sc in svc.sidecars)
+    if svc.sidecars:
         snippets: list[str] = []
         kill_vars = ["$$MAIN_PID"]
-        for idx, sc in enumerate(cfg.service.sidecars):
+        for idx, sc in enumerate(svc.sidecars):
             sc_env = merge_env(profile.env, sc.env)
             unset_keys = [k for k, v in sc.env.items() if v is None]
             env_flags = " ".join(f"-u {shlex.quote(k)}" for k in unset_keys)
@@ -1718,81 +2447,210 @@ def render_service_unit(cfg: SandboxConfig) -> str:
                 [resolve_path(sc.cmd, sc_env), *[resolve_path(a, sc_env) for a in sc.args]]
             )
             prefix = f"env {env_flags} {set_flags}".strip()
-            snippets.append(f"{prefix} {sc_cmd} & SIDECAR_PID_{idx}=$$!;")
+            sc_secrets = merge_env({}, sc.secrets)
+            if sc_secrets:
+                sc_env_file = (
+                    f"{os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{host_uid()}'}"
+                    f"/sandbox-ctl/{unit_id}-sidecar-{sc.name}.env"
+                )
+                snippets.append(
+                    f"(set -a; . {shlex.quote(sc_env_file)}; set +a; exec {prefix} {sc_cmd}) & SIDECAR_PID_{idx}=$$!;"
+                )
+            else:
+                snippets.append(f"{prefix} {sc_cmd} & SIDECAR_PID_{idx}=$$!;")
             kill_vars.append(f"$$SIDECAR_PID_{idx}")
         trap = f'trap "kill {" ".join(kill_vars)} 2>/dev/null || true" EXIT;'
         exec_start = f"/bin/bash -c '{trap} {shlex.join(main_parts)} & MAIN_PID=$$!; {' '.join(snippets)} wait -n'"
     else:
         exec_start = shlex.join(main_parts)
 
-    extra_unit_lines = ""
-    secrets_env_line = ""
-    if profile.secrets:
-        extra_unit_lines += (
-            f"Requires={cfg.name}-secrets.service\nAfter={cfg.name}-secrets.service\n"
-        )
-        secrets_env_line = f"EnvironmentFile=%t/sandbox-ctl/{cfg.name}.env\n"
-    if cfg.isolated_helper.enabled and cfg.isolated_helper.cmd:
-        extra_unit_lines += f"Wants={cfg.name}-helper.service\nAfter={cfg.name}-helper.service\n"
+    after_list = ["network-online.target", *deps.after]
+    wants_list = ["network-online.target", *deps.wants]
+    requires_list = list(deps.requires)
+    before_list = list(deps.before)
+    part_of_list = list(deps.part_of)
+    binds_to_list = list(deps.binds_to)
 
-    props_block = "\n".join(props)
-    return (
-        f"[Unit]\n"
-        f"Description=Sandbox Service - {cfg.name}\n"
-        f"After=network-online.target\n"
-        f"Wants=network-online.target\n"
-        f"{extra_unit_lines}"
-        f"StartLimitIntervalSec=40\n"
-        f"StartLimitBurst=4\n\n"
-        f"[Service]\n"
-        f"Type=simple\n"
-        f"{props_block}\n"
-        f"{secrets_env_line}"
-        f"ExecStart={exec_start}\n"
-        f"Restart=always\n"
-        f"RestartSec=60\n"
-        f"RestartMaxDelaySec=300\n"
-        f"RestartSteps=5\n"
-        f"KillMode=mixed\n"
-        f"KillSignal=SIGTERM\n"
-        f"TimeoutStopSec=30\n"
-        f"StandardOutput=journal\n"
-        f"StandardError=journal\n"
-        f"SyslogIdentifier={cfg.name}\n\n"
-        f"[Install]\n"
-        f"WantedBy=default.target\n"
+    secrets_env_line = ""
+    if profile.secrets or sidecar_has_secrets:
+        requires_list.append(f"{unit_id}-secrets.service")
+        after_list.append(f"{unit_id}-secrets.service")
+        if profile.secrets:
+            secrets_env_line = f"EnvironmentFile=%t/sandbox-ctl/{unit_id}.env\n"
+
+    if cfg.schema_version >= 2:
+        effective_helpers = _dedup_list(list(cfg.general_helpers) + list(svc.helpers))
+        for h_id in effective_helpers:
+            hlp = cfg.helpers.get(h_id)
+            if hlp and hlp.enabled and hlp.cmd:
+                wants_list.append(f"{h_id}.service")
+                after_list.append(f"{h_id}.service")
+    elif cfg.isolated_helper.enabled and cfg.isolated_helper.cmd:
+        wants_list.append(f"{cfg.name}-helper.service")
+        after_list.append(f"{cfg.name}-helper.service")
+
+    unit_lines = [
+        "[Unit]",
+        f"Description={svc.description or f'Sandbox Service - {unit_id}'}",
+        *_format_dep_lines("After", after_list),
+        *_format_dep_lines("Before", before_list),
+        *_format_dep_lines("Wants", wants_list),
+        *_format_dep_lines("Requires", requires_list),
+        *_format_dep_lines("PartOf", part_of_list),
+        *_format_dep_lines("BindsTo", binds_to_list),
+        f"StartLimitIntervalSec={deps.start_limit_interval_sec or '40'}",
+        f"StartLimitBurst={deps.start_limit_burst if deps.start_limit_burst is not None else 4}",
+    ]
+
+    svc_lines = ["[Service]", f"Type={knobs.type}"]
+    if svc.slice:
+        svc_lines.append(f"Slice={svc.slice}")
+    svc_lines.extend(props)
+    if secrets_env_line:
+        svc_lines.append(secrets_env_line.rstrip("\n"))
+    for pre in knobs.exec_start_pre:
+        svc_lines.append(f"ExecStartPre={resolve_path(pre, profile.env)}")
+    svc_lines.append(f"ExecStart={exec_start}")
+    for post in knobs.exec_stop_post:
+        svc_lines.append(f"ExecStopPost={resolve_path(post, profile.env)}")
+
+    restart_sec = knobs.restart_sec if knobs.restart_sec is not None else "60"
+    svc_lines.append(f"Restart={knobs.restart}")
+    svc_lines.append(f"RestartSec={restart_sec}")
+    if knobs.restart_max_delay_sec is not None:
+        svc_lines.append(f"RestartMaxDelaySec={knobs.restart_max_delay_sec}")
+    elif cfg.schema_version == 1:
+        svc_lines.append("RestartMaxDelaySec=300")
+    if knobs.restart_steps is not None:
+        svc_lines.append(f"RestartSteps={knobs.restart_steps}")
+    elif cfg.schema_version == 1:
+        svc_lines.append("RestartSteps=5")
+    if knobs.timeout_start_sec is not None:
+        svc_lines.append(f"TimeoutStartSec={knobs.timeout_start_sec}")
+    svc_lines.append(f"KillMode={knobs.kill_mode}")
+    svc_lines.append(f"KillSignal={knobs.kill_signal}")
+    if knobs.timeout_stop_sec is not None:
+        svc_lines.append(f"TimeoutStopSec={knobs.timeout_stop_sec}")
+    if knobs.success_exit_status:
+        svc_lines.append(f"SuccessExitStatus={knobs.success_exit_status}")
+    if knobs.restart_force_exit_status:
+        svc_lines.append(f"RestartForceExitStatus={knobs.restart_force_exit_status}")
+    svc_lines.extend(
+        [
+            "StandardOutput=journal",
+            "StandardError=journal",
+            f"SyslogIdentifier={knobs.syslog_identifier or unit_id}",
+        ]
     )
 
+    wanted_by = list(deps.wanted_by) if deps.wanted_by else ["default.target"]
+    install_lines = ["[Install]", *_format_dep_lines("WantedBy", wanted_by)]
 
-def render_isolated_helper_unit(cfg: SandboxConfig) -> str:
-    """Render ~/.config/systemd/user/<name>-helper.service (unsandboxed host companion)."""
-    hlp = cfg.isolated_helper
+    return "\n".join(unit_lines) + "\n\n" + "\n".join(svc_lines) + "\n\n" + "\n".join(install_lines) + "\n"
+
+
+def render_isolated_helper_unit(cfg: SandboxConfig, helper_name: str | None = None) -> str:
+    """Render ~/.config/systemd/user/<helper>.service (unsandboxed host companion)."""
+    if helper_name is not None:
+        hlp = cfg.helpers[helper_name]
+        unit_id = helper_name
+        is_v2 = True
+    else:
+        hlp = cfg.isolated_helper
+        unit_id = f"{cfg.name}-helper"
+        is_v2 = False
+
     env = merge_env(
         {"LAUNCHER_INSTALL_SOURCE": cfg.install_source} if cfg.install_source else {}, hlp.env
     )
+    expanded_env: dict[str, str] = {}
+    for k, v in env.items():
+        expanded_env[k] = resolve_path(v, expanded_env)
+    env = expanded_env
+
     secrets = merge_env({}, hlp.secrets)
-    launcher_bin = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
+    knobs = hlp.systemd
+    deps = hlp.unit
+
     parts = [resolve_path(hlp.cmd, env), *[resolve_path(a, env) for a in hlp.args]]
-    if secrets:
+    if not is_v2 and secrets:
+        launcher_bin = str(Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME)
         parts = [launcher_bin, "secret-run", cfg.name, "--helper", "--", *parts]
-    env_lines = "\n".join(f"Environment={k}={v}" for k, v in env.items())
-    if env_lines:
-        env_lines += "\n"
-    return (
-        f"[Unit]\n"
-        f"Description=Isolated Host Helper - {cfg.name}\n"
-        f"PartOf={cfg.name}.service\n"
-        f"Before={cfg.name}.service\n\n"
-        f"[Service]\n"
-        f"Type=simple\n"
-        f"{env_lines}"
-        f"ExecStart={shlex.join(parts)}\n"
-        f"Restart=always\n"
-        f"RestartSec=5\n"
-        f"SyslogIdentifier={cfg.name}-helper\n\n"
-        f"[Install]\n"
-        f"WantedBy={cfg.name}.service\n"
+
+    unit_lines = [
+        "[Unit]",
+        f"Description={hlp.description or f'Isolated Host Helper - {unit_id}'}",
+    ]
+    if is_v2:
+        after_list = list(deps.after)
+        requires_list = list(deps.requires)
+        if secrets:
+            requires_list.append(f"{unit_id}-secrets.service")
+            after_list.append(f"{unit_id}-secrets.service")
+        unit_lines.extend(_format_dep_lines("After", after_list))
+        unit_lines.extend(_format_dep_lines("Before", deps.before))
+        unit_lines.extend(_format_dep_lines("Wants", deps.wants))
+        unit_lines.extend(_format_dep_lines("Requires", requires_list))
+        unit_lines.extend(_format_dep_lines("PartOf", deps.part_of))
+        unit_lines.extend(_format_dep_lines("BindsTo", deps.binds_to))
+        if deps.start_limit_interval_sec is not None:
+            unit_lines.append(f"StartLimitIntervalSec={deps.start_limit_interval_sec}")
+        if deps.start_limit_burst is not None:
+            unit_lines.append(f"StartLimitBurst={deps.start_limit_burst}")
+    else:
+        unit_lines.append(f"PartOf={cfg.name}.service")
+        unit_lines.append(f"Before={cfg.name}.service")
+
+    svc_lines = ["[Service]", f"Type={knobs.type}"]
+    if hlp.slice:
+        svc_lines.append(f"Slice={hlp.slice}")
+    if hlp.workdir:
+        svc_lines.append(f"WorkingDirectory={resolve_path(hlp.workdir, env)}")
+    for k, v in env.items():
+        svc_lines.append(f"Environment={k}={v}")
+    for ef in hlp.env_files:
+        prefix = "-" if ef.optional else ""
+        svc_lines.append(f"EnvironmentFile={prefix}{resolve_path(ef.path, env)}")
+    if is_v2 and secrets:
+        svc_lines.append(f"EnvironmentFile=%t/sandbox-ctl/{unit_id}.env")
+    if knobs.runtime_directory:
+        svc_lines.append(f"RuntimeDirectory={knobs.runtime_directory}")
+        if knobs.runtime_directory_preserve:
+            svc_lines.append(f"RuntimeDirectoryPreserve={knobs.runtime_directory_preserve}")
+    if knobs.memory_high:
+        svc_lines.append(f"MemoryHigh={knobs.memory_high}")
+    if knobs.memory_max:
+        svc_lines.append(f"MemoryMax={knobs.memory_max}")
+    if knobs.cpu_weight is not None:
+        svc_lines.append(f"CPUWeight={knobs.cpu_weight}")
+    for pre in knobs.exec_start_pre:
+        svc_lines.append(f"ExecStartPre={resolve_path(pre, env)}")
+    svc_lines.append(f"ExecStart={shlex.join(parts)}")
+    for post in knobs.exec_stop_post:
+        svc_lines.append(f"ExecStopPost={resolve_path(post, env)}")
+    svc_lines.append(f"Restart={knobs.restart}")
+    svc_lines.append(f"RestartSec={knobs.restart_sec or '5'}")
+    if knobs.timeout_stop_sec is not None:
+        svc_lines.append(f"TimeoutStopSec={knobs.timeout_stop_sec}")
+    svc_lines.extend(
+        [
+            "StandardOutput=journal",
+            "StandardError=journal",
+            f"SyslogIdentifier={knobs.syslog_identifier or unit_id}",
+        ]
     )
+
+    if is_v2:
+        wanted_by = list(deps.wanted_by)
+        install_block = (
+            "\n\n[Install]\n" + "\n".join(_format_dep_lines("WantedBy", wanted_by))
+            if wanted_by
+            else ""
+        )
+    else:
+        install_block = f"\n\n[Install]\nWantedBy={cfg.name}.service"
+
+    return "\n".join(unit_lines) + "\n\n" + "\n".join(svc_lines) + install_block + "\n"
 
 
 def render_desktop_entry(entry: DesktopEntryConfig) -> str:
@@ -1819,32 +2677,168 @@ def render_desktop_entry(entry: DesktopEntryConfig) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_units_and_desktops(cfg: SandboxConfig) -> None:
-    """Write systemd service/secrets/helper units and GUI desktop entries."""
+def write_units_and_desktops(cfg: SandboxConfig) -> list[str]:
+    """Write systemd slices/targets/timers/services/secrets/helpers and desktop entries.
+
+    Returns list of generated systemd unit filenames.
+    """
     u_dir = systemd_user_dir()
     u_dir.mkdir(parents=True, exist_ok=True)
-    svc_file = u_dir / f"{cfg.name}.service"
-    svc_file.write_text(render_service_unit(cfg), encoding="utf-8")
+    prev_manifest = _load_unit_manifest(cfg.name)
+    written_units: list[str] = []
+    runtime_envs: list[str] = []
 
-    profile = build_effective_profile(cfg, for_service=True)
-    sec_file = u_dir / f"{cfg.name}-secrets.service"
-    if profile.secrets:
-        sec_file.write_text(render_secrets_unit(cfg), encoding="utf-8")
-    elif sec_file.exists():
-        sec_file.unlink()
+    if cfg.schema_version >= 2:
+        for sl_name, sl in cfg.slices.items():
+            fname = f"{sl_name}.slice"
+            (u_dir / fname).write_text(render_slice_unit(sl), encoding="utf-8")
+            written_units.append(fname)
 
-    hlp_file = u_dir / f"{cfg.name}-helper.service"
-    if cfg.isolated_helper.enabled and cfg.isolated_helper.cmd:
-        hlp_file.write_text(render_isolated_helper_unit(cfg), encoding="utf-8")
-    elif hlp_file.exists():
-        hlp_file.unlink()
+        for tgt_name, tgt in cfg.targets.items():
+            fname = f"{tgt_name}.target"
+            (u_dir / fname).write_text(render_target_unit(tgt), encoding="utf-8")
+            written_units.append(fname)
+            if tgt.startup_delay:
+                tname = f"{tgt_name}.timer"
+                (u_dir / tname).write_text(render_target_timer_unit(tgt), encoding="utf-8")
+                written_units.append(tname)
+
+        for h_name, hlp in cfg.helpers.items():
+            if hlp.enabled and hlp.cmd:
+                fname = f"{h_name}.service"
+                (u_dir / fname).write_text(
+                    render_isolated_helper_unit(cfg, helper_name=h_name), encoding="utf-8"
+                )
+                written_units.append(fname)
+                if merge_env({}, hlp.secrets):
+                    sname = f"{h_name}-secrets.service"
+                    (u_dir / sname).write_text(
+                        render_secrets_unit(
+                            cfg,
+                            unit_name=h_name,
+                            helper_name=h_name,
+                            wait_unlock=hlp.secrets_wait_unlock,
+                        ),
+                        encoding="utf-8",
+                    )
+                    written_units.append(sname)
+                    runtime_envs.append(f"{h_name}.env")
+
+        for s_name, svc in cfg.services.items():
+            if svc.enabled and svc.cmd:
+                fname = f"{s_name}.service"
+                (u_dir / fname).write_text(
+                    render_service_unit(cfg, service_name=s_name), encoding="utf-8"
+                )
+                written_units.append(fname)
+                prof = build_effective_profile(cfg, service_name=s_name)
+                if prof.secrets:
+                    sname = f"{s_name}-secrets.service"
+                    (u_dir / sname).write_text(
+                        render_secrets_unit(
+                            cfg,
+                            unit_name=s_name,
+                            service_name=s_name,
+                            wait_unlock=svc.secrets_wait_unlock,
+                        ),
+                        encoding="utf-8",
+                    )
+                    written_units.append(sname)
+                    runtime_envs.append(f"{s_name}.env")
+    else:
+        svc_file = u_dir / f"{cfg.name}.service"
+        svc_file.write_text(render_service_unit(cfg), encoding="utf-8")
+        written_units.append(f"{cfg.name}.service")
+
+        profile = build_effective_profile(cfg, for_service=True)
+        sidecar_has_secrets = any(bool(merge_env({}, sc.secrets)) for sc in cfg.service.sidecars)
+        sec_file = u_dir / f"{cfg.name}-secrets.service"
+        if profile.secrets or sidecar_has_secrets:
+            sec_file.write_text(render_secrets_unit(cfg), encoding="utf-8")
+            written_units.append(f"{cfg.name}-secrets.service")
+            if profile.secrets:
+                runtime_envs.append(f"{cfg.name}.env")
+            for sc in cfg.service.sidecars:
+                if merge_env({}, sc.secrets):
+                    runtime_envs.append(f"{cfg.name}-sidecar-{sc.name}.env")
+        elif sec_file.exists():
+            sec_file.unlink()
+
+        hlp_file = u_dir / f"{cfg.name}-helper.service"
+        if cfg.isolated_helper.enabled and cfg.isolated_helper.cmd:
+            hlp_file.write_text(render_isolated_helper_unit(cfg), encoding="utf-8")
+            written_units.append(f"{cfg.name}-helper.service")
+        elif hlp_file.exists():
+            hlp_file.unlink()
+
+    for stale_unit in set(prev_manifest["units"]) - set(written_units):
+        stale_path = u_dir / stale_unit
+        if stale_path.exists():
+            stale_path.unlink()
 
     app_dir = Path(host_home()) / ".local" / "share" / "applications"
     app_dir.mkdir(parents=True, exist_ok=True)
+    written_desktops: list[str] = []
     for entry in cfg.desktop:
         df = app_dir / f"{entry.id}.desktop"
         df.write_text(render_desktop_entry(entry), encoding="utf-8")
         os.chmod(df, 0o644)
+        written_desktops.append(entry.id)
+
+    for stale_desk in set(prev_manifest["desktops"]) - set(written_desktops):
+        stale_df = app_dir / f"{stale_desk}.desktop"
+        if stale_df.exists():
+            stale_df.unlink()
+
+    _save_unit_manifest(cfg.name, written_units, written_desktops, runtime_envs)
+    return written_units
+
+
+def _v2_units_to_enable(cfg: SandboxConfig) -> list[str]:
+    """Compute the ordered list of systemd units to enable for a v2 config."""
+    to_enable: list[str] = []
+    for t_name, tgt in cfg.targets.items():
+        if tgt.startup_delay:
+            to_enable.append(f"{t_name}.timer")
+        elif tgt.wanted_by:
+            to_enable.append(f"{t_name}.target")
+    for h_name, hlp in cfg.helpers.items():
+        if hlp.enabled and hlp.cmd and hlp.unit.wanted_by:
+            to_enable.append(f"{h_name}.service")
+    for s_name, svc in cfg.services.items():
+        if svc.enabled and svc.cmd:
+            to_enable.append(f"{s_name}.service")
+    return _dedup_list(to_enable)
+
+
+def _v2_root_start_units(cfg: SandboxConfig) -> list[str]:
+    """Compute top-level targets (or enabled services/helpers) to start/stop/restart for a v2 config."""
+    if cfg.targets:
+        child_targets = {
+            part
+            for tgt in cfg.targets.values()
+            for part in tgt.part_of
+            if part.endswith(".target")
+        }
+        all_tgt_names = {f"{t}.target" for t in cfg.targets}
+        # Root targets are targets not listed as PartOf another target in this YAML
+        roots = [
+            f"{t_name}.target"
+            for t_name, tgt in cfg.targets.items()
+            if not any(p in all_tgt_names for p in tgt.part_of)
+        ]
+        if roots:
+            return roots
+        if child_targets:
+            return sorted(child_targets)
+    units: list[str] = []
+    for h_name, hlp in cfg.helpers.items():
+        if hlp.enabled and hlp.cmd:
+            units.append(f"{h_name}.service")
+    for s_name, svc in cfg.services.items():
+        if svc.enabled and svc.cmd:
+            units.append(f"{s_name}.service")
+    return units
 
 
 def default_yaml_template(app_name: str) -> dict[str, Any]:
@@ -2014,7 +3008,11 @@ def cmd_install(args: list[str]) -> int:
         os.chmod(script_target, 0o755)
 
     stub_script = Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME
-    wrappers = cfg.wrapper if cfg.wrapper else [WrapperConfig(name=cfg.name)]
+    wrappers = (
+        cfg.wrapper
+        if cfg.wrapper
+        else ([] if cfg.schema_version >= 2 else [WrapperConfig(name=cfg.name)])
+    )
     for w in wrappers:
         wrapper = bin_dir / w.name
         if wrapper.is_symlink():
@@ -2047,7 +3045,18 @@ def cmd_install(args: list[str]) -> int:
 
     if is_systemd_running():
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-        if cfg.service.enabled:
+        if cfg.schema_version >= 2:
+            for unit in _v2_units_to_enable(cfg):
+                subprocess.run(["systemctl", "--user", "enable", unit], check=False)
+            start_units = _v2_root_start_units(cfg)
+            if start_units:
+                if no_start:
+                    for unit in start_units:
+                        subprocess.run(["systemctl", "--user", "stop", unit], check=False)
+                else:
+                    for unit in start_units:
+                        subprocess.run(["systemctl", "--user", "restart", unit], check=False)
+        elif cfg.service.enabled:
             subprocess.run(["systemctl", "--user", "enable", f"{cfg.name}.service"], check=False)
             if no_start:
                 subprocess.run(["systemctl", "--user", "stop", f"{cfg.name}.service"], check=False)
@@ -2063,16 +3072,48 @@ def cmd_uninstall(app_name: str) -> int:
     """Stop/disable services, run uninstall hooks, and remove stubs, units, and desktop entries."""
     cfg = load_config(app_name)
     profile = build_effective_profile(cfg)
+    manifest = _load_unit_manifest(cfg.name)
+
+    units_to_remove: list[str] = list(manifest["units"])
+    runtime_envs: list[str] = list(manifest["runtime_envs"])
+    if cfg.schema_version >= 2:
+        for t_name, tgt in cfg.targets.items():
+            if tgt.startup_delay:
+                units_to_remove.append(f"{t_name}.timer")
+            units_to_remove.append(f"{t_name}.target")
+        for s_name in cfg.services:
+            units_to_remove.extend([f"{s_name}.service", f"{s_name}-secrets.service"])
+            runtime_envs.append(f"{s_name}.env")
+        for h_name in cfg.helpers:
+            units_to_remove.extend([f"{h_name}.service", f"{h_name}-secrets.service"])
+            runtime_envs.append(f"{h_name}.env")
+        for sl_name in cfg.slices:
+            units_to_remove.append(f"{sl_name}.slice")
+    else:
+        units_to_remove.extend(
+            [f"{cfg.name}.service", f"{cfg.name}-secrets.service", f"{cfg.name}-helper.service"]
+        )
+        runtime_envs.append(f"{cfg.name}.env")
+        for sc in cfg.service.sidecars:
+            runtime_envs.append(f"{cfg.name}-sidecar-{sc.name}.env")
+    units_to_remove = _dedup_list(units_to_remove)
+
     if is_systemd_running():
-        for unit in (f"{cfg.name}.service", f"{cfg.name}-helper.service"):
-            subprocess.run(["systemctl", "--user", "stop", unit], check=False)
-            subprocess.run(["systemctl", "--user", "disable", unit], check=False)
+        for unit in units_to_remove:
+            if unit.endswith((".timer", ".target", ".service")):
+                subprocess.run(["systemctl", "--user", "stop", unit], check=False)
+                subprocess.run(["systemctl", "--user", "disable", unit], check=False)
     for hook_cmd in cfg.hooks.uninstall:
         if hook_cmd.strip():
             run_sandbox(cfg, profile, ["/bin/bash", "-c", hook_cmd], resolve_secrets=False)
 
     bin_dir = Path(host_home()) / ".local" / "bin"
-    for stub in [w.name for w in cfg.wrapper] if cfg.wrapper else [cfg.name]:
+    stubs = (
+        [w.name for w in cfg.wrapper]
+        if cfg.wrapper
+        else ([] if cfg.schema_version >= 2 else [cfg.name])
+    )
+    for stub in stubs:
         wrapper = bin_dir / stub
         if wrapper.is_symlink() and os.readlink(wrapper) == LAUNCHER_NAME:
             wrapper.unlink()
@@ -2083,25 +3124,26 @@ def cmd_uninstall(app_name: str) -> int:
         ):
             wrapper.unlink()
 
-    for unit in (
-        f"{cfg.name}.service",
-        f"{cfg.name}-secrets.service",
-        f"{cfg.name}-helper.service",
-    ):
+    for unit in units_to_remove:
         p = systemd_user_dir() / unit
         if p.exists():
             p.unlink()
-    runtime_env = (
-        Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}")
-        / "sandbox-ctl"
-        / f"{cfg.name}.env"
+
+    manifest_file = _unit_manifest_path(cfg.name)
+    if manifest_file.exists():
+        manifest_file.unlink()
+
+    runtime_dir = (
+        Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}") / "sandbox-ctl"
     )
-    if runtime_env.exists():
-        runtime_env.unlink()
+    for env_name in _dedup_list(runtime_envs):
+        runtime_env = runtime_dir / env_name
+        if runtime_env.exists():
+            runtime_env.unlink()
 
     app_dir = Path(host_home()) / ".local" / "share" / "applications"
-    for entry in cfg.desktop:
-        df = app_dir / f"{entry.id}.desktop"
+    for desk_id in _dedup_list([e.id for e in cfg.desktop] + list(manifest["desktops"])):
+        df = app_dir / f"{desk_id}.desktop"
         if df.exists():
             df.unlink()
 
@@ -2259,10 +3301,16 @@ def cmd_system(args: list[str]) -> int:
 def _extract_common_flags(
     argv: list[str],
 ) -> tuple[list[str], dict[str, str], dict[str, bool], str | None, list[str]]:
-    """Extract --profile, --mount, --secret, --gui, --sudo, and --all-access flags."""
+    """Extract --profile, --mount, --secret, --gui, --sudo, --all-access, --pipe, and --pty flags."""
     cli_mounts: list[str] = []
     cli_secrets: dict[str, str] = {}
-    flags: dict[str, bool] = {"all_access": False, "gui": False, "sudo": False}
+    flags: dict[str, bool] = {
+        "all_access": False,
+        "gui": False,
+        "sudo": False,
+        "pipe": False,
+        "pty": False,
+    }
     profile_name: str | None = None
     rest: list[str] = []
     i = 0
@@ -2295,6 +3343,12 @@ def _extract_common_flags(
             flags["gui"] = True
         elif tok in ("--sudo", "--admin"):
             flags["sudo"] = True
+        elif tok == "--pipe":
+            flags["pipe"] = True
+            flags["pty"] = False
+        elif tok == "--pty":
+            flags["pty"] = True
+            flags["pipe"] = False
         else:
             rest.append(tok)
         i += 1
@@ -2475,31 +3529,72 @@ def cmd_secret(args: list[str]) -> int:
 
 
 def cmd_secret_run(args: list[str]) -> int:
-    """Resolve service or isolated_helper secrets in memory and exec target command."""
+    """Resolve service or helper secrets in memory and exec target command."""
     is_helper = False
+    helper_name: str | None = None
+    service_name: str | None = None
+    wait_unlock_s: float = 0.0
     filtered: list[str] = []
     sep_idx = args.index("--") if "--" in args else -1
     if sep_idx == -1 or sep_idx < 1:
         print(
-            "Usage: sandbox-ctl secret-run <app_name> [--helper] -- <cmd> [args...]",
+            "Usage: sandbox-ctl secret-run <app_name> [--helper [name] | --service <name>] [--wait-unlock <sec>] -- <cmd> [args...]",
             file=sys.stderr,
         )
         return 1
-    for tok in args[:sep_idx]:
+    head = args[:sep_idx]
+    i = 0
+    while i < len(head):
+        tok = head[i]
         if tok == "--helper":
             is_helper = True
+            if i + 1 < len(head) and not head[i + 1].startswith("-"):
+                helper_name = head[i + 1]
+                i += 2
+                continue
+        elif tok.startswith("--helper="):
+            is_helper = True
+            helper_name = tok.split("=", 1)[1]
+        elif tok == "--service" and i + 1 < len(head):
+            service_name = head[i + 1]
+            i += 2
+            continue
+        elif tok.startswith("--service="):
+            service_name = tok.split("=", 1)[1]
+        elif tok == "--wait-unlock" and i + 1 < len(head):
+            wait_unlock_s = float(head[i + 1])
+            i += 2
+            continue
+        elif tok.startswith("--wait-unlock="):
+            wait_unlock_s = float(tok.split("=", 1)[1])
         else:
             filtered.append(tok)
+        i += 1
+
+    if not filtered:
+        print("Error: secret-run requires <app_name>.", file=sys.stderr)
+        return 1
     app_name = filtered[0]
     cmd = args[sep_idx + 1 :]
     cfg = load_config(app_name)
-    secrets_map = (
-        merge_env({}, cfg.isolated_helper.secrets)
-        if is_helper
-        else merge_env(cfg.secrets, cfg.service.secrets)
-    )
+    if is_helper:
+        if helper_name and helper_name in cfg.helpers:
+            secrets_map = merge_env({}, cfg.helpers[helper_name].secrets)
+        elif helper_name:
+            print(f"Error: Helper '{helper_name}' not found in '{app_name}'.", file=sys.stderr)
+            return 1
+        else:
+            secrets_map = merge_env({}, cfg.isolated_helper.secrets)
+    elif service_name:
+        if service_name not in cfg.services:
+            print(f"Error: Service '{service_name}' not found in '{app_name}'.", file=sys.stderr)
+            return 1
+        secrets_map = merge_env(cfg.secrets, cfg.services[service_name].secrets)
+    else:
+        secrets_map = merge_env(cfg.secrets, cfg.service.secrets)
+
     try:
-        resolved = SecretResolver().resolve_map(secrets_map)
+        resolved = SecretResolver(wait_unlock_s=wait_unlock_s).resolve_map(secrets_map)
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -2515,24 +3610,9 @@ def _systemd_env_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
-def cmd_secret_export(app_name: str) -> int:
-    """Resolve service secrets on the host into 0600 RAM-only $XDG_RUNTIME_DIR/sandbox-ctl/<name>.env."""
-    cfg = load_config(app_name)
-    secrets_map = merge_env(cfg.secrets, cfg.service.secrets)
-    try:
-        resolved = SecretResolver().resolve_map(secrets_map)
-    except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    runtime_dir = (
-        Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}") / "sandbox-ctl"
-    )
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(runtime_dir, 0o700)
-
-    target = runtime_dir / f"{cfg.name}.env"
-    tmp_target = runtime_dir / f".{cfg.name}.env.{os.getpid()}.tmp"
+def _write_runtime_env_file(runtime_dir: Path, filename: str, resolved: dict[str, str]) -> None:
+    target = runtime_dir / filename
+    tmp_target = runtime_dir / f".{filename}.{os.getpid()}.tmp"
     lines = [f"{k}={_systemd_env_quote(v)}\n" for k, v in sorted(resolved.items())]
     fd = os.open(tmp_target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -2543,6 +3623,104 @@ def cmd_secret_export(app_name: str) -> int:
         if tmp_target.exists():
             tmp_target.unlink()
         raise
+
+
+def cmd_secret_export(
+    app_name_or_args: str | list[str],
+    *,
+    service_name: str | None = None,
+    helper_name: str | None = None,
+    wait_unlock_s: float = 0.0,
+) -> int:
+    """Resolve service/helper secrets on the host into 0600 RAM-only $XDG_RUNTIME_DIR/sandbox-ctl/<unit>.env."""
+    if isinstance(app_name_or_args, list):
+        pos: list[str] = []
+        i = 0
+        while i < len(app_name_or_args):
+            tok = app_name_or_args[i]
+            if tok == "--service" and i + 1 < len(app_name_or_args):
+                service_name = app_name_or_args[i + 1]
+                i += 2
+                continue
+            if tok.startswith("--service="):
+                service_name = tok.split("=", 1)[1]
+            elif tok == "--helper" and i + 1 < len(app_name_or_args):
+                helper_name = app_name_or_args[i + 1]
+                i += 2
+                continue
+            elif tok.startswith("--helper="):
+                helper_name = tok.split("=", 1)[1]
+            elif tok == "--wait-unlock" and i + 1 < len(app_name_or_args):
+                wait_unlock_s = float(app_name_or_args[i + 1])
+                i += 2
+                continue
+            elif tok.startswith("--wait-unlock="):
+                wait_unlock_s = float(app_name_or_args[i + 1].split("=", 1)[1]) if "=" not in tok else float(tok.split("=", 1)[1])
+            else:
+                pos.append(tok)
+            i += 1
+        if not pos:
+            print(
+                "Usage: sandbox-ctl secret-export <app_name> [--service <name> | --helper <name>] [--wait-unlock <sec>]",
+                file=sys.stderr,
+            )
+            return 1
+        app_name = pos[0]
+    else:
+        app_name = app_name_or_args
+
+    cfg = load_config(app_name)
+    resolver = SecretResolver(wait_unlock_s=wait_unlock_s)
+
+    runtime_dir = (
+        Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}") / "sandbox-ctl"
+    )
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(runtime_dir, 0o700)
+
+    if helper_name:
+        if helper_name not in cfg.helpers:
+            print(f"Error: Helper '{helper_name}' not found in '{cfg.name}'.", file=sys.stderr)
+            return 1
+        secrets_map = merge_env({}, cfg.helpers[helper_name].secrets)
+        try:
+            resolved = resolver.resolve_map(secrets_map)
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        _write_runtime_env_file(runtime_dir, f"{helper_name}.env", resolved)
+        return 0
+
+    if service_name:
+        if service_name not in cfg.services:
+            print(f"Error: Service '{service_name}' not found in '{cfg.name}'.", file=sys.stderr)
+            return 1
+        secrets_map = merge_env(cfg.secrets, cfg.services[service_name].secrets)
+        try:
+            resolved = resolver.resolve_map(secrets_map)
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        _write_runtime_env_file(runtime_dir, f"{service_name}.env", resolved)
+        return 0
+
+    # v1 single-service + sidecar secrets
+    secrets_map = merge_env(cfg.secrets, cfg.service.secrets)
+    try:
+        resolved = resolver.resolve_map(secrets_map)
+        sidecar_resolved: dict[str, dict[str, str]] = {}
+        for sc in cfg.service.sidecars:
+            sc_map = merge_env({}, sc.secrets)
+            if sc_map:
+                sidecar_resolved[sc.name] = resolver.resolve_map(sc_map)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if resolved or not sidecar_resolved:
+        _write_runtime_env_file(runtime_dir, f"{cfg.name}.env", resolved)
+    for sc_name, sc_vals in sidecar_resolved.items():
+        _write_runtime_env_file(runtime_dir, f"{cfg.name}-sidecar-{sc_name}.env", sc_vals)
     return 0
 
 
@@ -2564,6 +3742,33 @@ def cmd_selftest(app_name: str) -> int:
         if res != 0:
             rc = res
     return rc
+
+
+def _resolve_cli_units(cfg: SandboxConfig, extra: list[str]) -> tuple[list[str], list[str]]:
+    """Resolve target systemd unit(s) and remaining flags for start/stop/restart/status/enable/disable/logs."""
+    if cfg.schema_version < 2:
+        return [f"{cfg.name}.service"], extra
+
+    known_units: dict[str, str] = {}
+    for t_name, tgt in cfg.targets.items():
+        known_units[t_name] = f"{t_name}.target"
+        known_units[f"{t_name}.target"] = f"{t_name}.target"
+        if tgt.startup_delay:
+            known_units[f"{t_name}.timer"] = f"{t_name}.timer"
+    for s_name in cfg.services:
+        known_units[s_name] = f"{s_name}.service"
+        known_units[f"{s_name}.service"] = f"{s_name}.service"
+    for h_name in cfg.helpers:
+        known_units[h_name] = f"{h_name}.service"
+        known_units[f"{h_name}.service"] = f"{h_name}.service"
+    for sl_name in cfg.slices:
+        known_units[sl_name] = f"{sl_name}.slice"
+        known_units[f"{sl_name}.slice"] = f"{sl_name}.slice"
+
+    if extra and not extra[0].startswith("-") and extra[0] in known_units:
+        return [known_units[extra[0]]], extra[1:]
+
+    return _v2_root_start_units(cfg), extra
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2593,10 +3798,11 @@ def main(argv: list[str] | None = None) -> int:
             "Usage: sandbox-ctl <command> [args...]\n"
             "Commands: scriptcopy, install, uninstall, destroy, edit, cat, selftest,\n"
             "          run, hotrun, shell, hotshell, start, stop, restart,\n"
-            "          status, enable, disable, logs, secret, secret-run, system\n"
+            "          status, enable, disable, logs, secret, secret-run, secret-export, system\n"
             "Common flags on run/hotrun/shell/hotshell:\n"
             "  --profile <name>                  Apply named profile from YAML\n"
             "  --gui                             Enable Wayland/X11/audio/GPU/IPC\n"
+            "  --pipe | --pty                    Force pipe or PTY mode (default: auto-TTY)\n"
             "  --mount <host>:<sandbox>[:ro|rw]  (repeatable)\n"
             "  --secret KEY=<uri>                (repeatable)\n"
             "Additional flags on hotrun/hotshell:\n"
@@ -2619,7 +3825,12 @@ def main(argv: list[str] | None = None) -> int:
     if sub == "uninstall" and rest:
         return cmd_uninstall(rest[0])
     if sub == "destroy" and rest:
-        p_home = Path(host_home()) / ".local" / "sandbox" / rest[0]
+        cfg = load_config(rest[0])
+        p_home = (
+            Path(resolve_path(cfg.persistent_home))
+            if cfg.persistent_home
+            else Path(host_home()) / ".local" / "sandbox" / rest[0]
+        )
         if p_home.exists():
             shutil.rmtree(p_home)
         print(f"Destroyed sandbox home: {p_home}")
@@ -2638,10 +3849,13 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.config_path and cfg.config_path.is_file():
             print(f"=== {cfg.config_path} ===")
             print(cfg.config_path.read_text(encoding="utf-8"))
-        svc = systemd_user_dir() / f"{cfg.name}.service"
-        if svc.is_file():
-            print(f"=== {svc} ===")
-            print(svc.read_text(encoding="utf-8"))
+        manifest = _load_unit_manifest(cfg.name)
+        unit_files = manifest["units"] if manifest["units"] else [f"{cfg.name}.service"]
+        for uname in unit_files:
+            upath = systemd_user_dir() / uname
+            if upath.is_file():
+                print(f"=== {upath} ===")
+                print(upath.read_text(encoding="utf-8"))
         return 0
     if sub == "selftest" and rest:
         return cmd_selftest(rest[0])
@@ -2652,12 +3866,47 @@ def main(argv: list[str] | None = None) -> int:
     if sub == "secret-run":
         return cmd_secret_run(rest)
     if sub == "secret-export" and rest:
-        return cmd_secret_export(rest[0])
+        return cmd_secret_export(rest)
     if sub in ("start", "stop", "restart", "status", "enable", "disable") and rest:
+        cfg = load_config(rest[0])
+        if cfg.schema_version >= 2 and sub in ("enable", "disable") and not (
+            len(rest) > 1 and not rest[1].startswith("-")
+        ):
+            units = _v2_units_to_enable(cfg)
+            extra_args = rest[1:]
+        else:
+            units, extra_args = _resolve_cli_units(cfg, rest[1:])
+        if not units:
+            print(f"Error: No systemd units configured for '{cfg.name}'.", file=sys.stderr)
+            return 1
         return subprocess.run(
-            ["systemctl", "--user", sub, f"{rest[0]}.service", *rest[1:]], check=False
+            ["systemctl", "--user", sub, *units, *extra_args], check=False
         ).returncode
     if sub == "logs" and rest:
+        cfg = load_config(rest[0])
+        if cfg.schema_version >= 2:
+            known: dict[str, str] = {}
+            for s_name in cfg.services:
+                known[s_name] = f"{s_name}.service"
+                known[f"{s_name}.service"] = f"{s_name}.service"
+            for h_name in cfg.helpers:
+                known[h_name] = f"{h_name}.service"
+                known[f"{h_name}.service"] = f"{h_name}.service"
+            if len(rest) > 1 and rest[1] in known:
+                log_units = [known[rest[1]]]
+                extra_args = rest[2:]
+            else:
+                log_units = [
+                    *[f"{h}.service" for h, hc in cfg.helpers.items() if hc.enabled and hc.cmd],
+                    *[f"{s}.service" for s, sc in cfg.services.items() if sc.enabled and sc.cmd],
+                ]
+                extra_args = rest[1:]
+            u_flags: list[str] = []
+            for u in log_units:
+                u_flags.extend(["-u", u])
+            return subprocess.run(
+                ["journalctl", "--user", *u_flags, "-f", *extra_args], check=False
+            ).returncode
         return subprocess.run(
             ["journalctl", "--user", "-u", f"{rest[0]}.service", "-f", *rest[1:]], check=False
         ).returncode
@@ -2677,6 +3926,8 @@ def main(argv: list[str] | None = None) -> int:
             "Error: --sudo and --all-access are only valid with hotrun/hotshell.", file=sys.stderr
         )
         return 1
+
+    pipe_mode: bool | None = True if flags["pipe"] else (False if flags["pty"] else None)
 
     sandbox_id = pos[0]
     tail = pos[1:]
@@ -2717,7 +3968,7 @@ def main(argv: list[str] | None = None) -> int:
     if sub in ("run", "hotrun"):
         if not tail:
             print(
-                f"Usage: sandbox-ctl {sub} [--profile <name>] [--gui] [--mount ...] [--secret ...] <sandboxid> <binary> [args...]",
+                f"Usage: sandbox-ctl {sub} [--profile <name>] [--gui] [--pipe|--pty] [--mount ...] [--secret ...] <sandboxid> <binary> [args...]",
                 file=sys.stderr,
             )
             return 1
@@ -2742,7 +3993,7 @@ def main(argv: list[str] | None = None) -> int:
             return 127
         dargs = wrap_entry.default_args if wrap_entry else []
         cmd = [resolved_bin or target_bin, *dargs, *bin_args]
-        return run_sandbox(cfg, profile, cmd)
+        return run_sandbox(cfg, profile, cmd, pipe_mode=pipe_mode)
 
     profile = build_effective_profile(
         cfg,
@@ -2756,7 +4007,7 @@ def main(argv: list[str] | None = None) -> int:
         session_mode=sub,
     )
     shell_bin = os.environ.get("SHELL", "/bin/bash")
-    return run_sandbox(cfg, profile, [shell_bin, "-l", *tail])
+    return run_sandbox(cfg, profile, [shell_bin, "-l", *tail], pipe_mode=pipe_mode)
 
 
 if __name__ == "__main__":
