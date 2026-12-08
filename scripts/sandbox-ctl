@@ -5,12 +5,13 @@ Confines arbitrary CLI and GUI binaries using systemd user transient units
 (systemd-run) or Bubblewrap (bwrap), with declarative YAML configuration,
 positive capability flags, extendable mounts/env/secrets, multi-binary stubs,
 multi-GUI desktop entries, an optional unsandboxed host isolated_helper, and
-in-memory KeePassXC secret injection via git-credential-keepassxc.
+in-memory KeePassXC secret injection via the native Browser Integration protocol.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import fcntl
 import getpass
@@ -21,14 +22,15 @@ import re
 import secrets as _secrets
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import yaml
 
@@ -1076,12 +1078,580 @@ def resolve_target_binary(binary_arg: str, profile: EffectiveProfile) -> str | N
     return None
 
 
+_T = TypeVar("_T")
+
+
 class KeystoreLockedError(RuntimeError):
     """Raised when KeePassXC is running but its database is locked."""
 
 
+class KeePassXCError(RuntimeError):
+    """Raised when KeePassXC returns a protocol error response."""
+
+    def __init__(self, message: str, *, code: str = "", action: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.action = action
+
+
+def _is_kpxc_locked_error(msg: str, code: str = "") -> bool:
+    if code == "1":
+        return True
+    low = msg.lower()
+    return any(
+        pat in low
+        for pat in (
+            "databasenotopened",
+            "database not opened",
+            "database is locked",
+            "datenbank nicht geöffnet",
+            "not unlocked",
+            "locked",
+            "failed to get database hash",
+        )
+    )
+
+
+def _import_pynacl() -> tuple[Any, Any, Any, Any]:
+    try:
+        from nacl.public import Box, PrivateKey, PublicKey
+        from nacl.utils import random as nacl_random
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyNaCl is required for KeePassXC Browser Integration "
+            "(install python-pynacl / pip install pynacl)."
+        ) from exc
+    return Box, PrivateKey, PublicKey, nacl_random
+
+
+def _matches_kpxc_group(entry_group: str | None, wanted_group: str) -> bool:
+    if not wanted_group:
+        return True
+    if not entry_group:
+        return False
+    eg = entry_group.strip().strip("/").lower()
+    wg = wanted_group.strip().strip("/").lower()
+    return eg == wg or eg.endswith(f"/{wg}")
+
+
+def _find_group_uuid_in_tree(nodes: Any, wanted_group: str, prefix: str = "") -> str:
+    if not isinstance(nodes, list):
+        return ""
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        name = str(node.get("name") or "")
+        path = f"{prefix}/{name}" if prefix else name
+        uuid = str(node.get("uuid") or "")
+        if uuid and _matches_kpxc_group(path, wanted_group):
+            return uuid
+        child_uuid = _find_group_uuid_in_tree(node.get("children"), wanted_group, path)
+        if child_uuid:
+            return child_uuid
+    return ""
+
+
+def _format_group_tree(nodes: Any, indent: int = 0) -> list[str]:
+    lines: list[str] = []
+    if not isinstance(nodes, list):
+        return lines
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        name = str(node.get("name") or "")
+        uuid = str(node.get("uuid") or "")
+        suffix = f" ({uuid})" if uuid else ""
+        lines.append(f"{'  ' * indent}{name}{suffix}")
+        lines.extend(_format_group_tree(node.get("children"), indent + 1))
+    return lines
+
+
+class KeePassXCClient:
+    """Native PyNaCl client for the KeePassXC Browser Integration UNIX socket protocol."""
+
+    def __init__(
+        self,
+        socket_path: str,
+        assoc_path: Path,
+        *,
+        timeout_s: float = 30.0,
+    ) -> None:
+        self.socket_path = socket_path
+        self.assoc_path = assoc_path
+        self.timeout_s = max(0.5, float(timeout_s))
+        self._sock: socket.socket | None = None
+        self._private_key: Any = None
+        self._public_key_b64: str = ""
+        self._box: Any = None
+        self._client_id: str = ""
+        self._server_version: str = ""
+        self._verified_assoc: dict[str, str] | None = None
+        self._recv_buf = bytearray()
+
+    @property
+    def is_connected(self) -> bool:
+        return self._sock is not None and self._box is not None
+
+    def __enter__(self) -> KeePassXCClient:
+        self.connect()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Close the UNIX socket and clear ephemeral session state."""
+        sock = self._sock
+        self._sock = None
+        self._box = None
+        self._private_key = None
+        self._public_key_b64 = ""
+        self._client_id = ""
+        self._verified_assoc = None
+        self._recv_buf.clear()
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def load_associations(assoc_path: Path) -> list[dict[str, str]]:
+        """Load persisted KeePassXC associations from 0600 JSON."""
+        if not assoc_path.is_file():
+            return []
+        try:
+            raw = json.loads(assoc_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        if isinstance(raw, dict) and isinstance(raw.get("associations"), list):
+            items: list[Any] = raw["associations"]
+        elif isinstance(raw, list):
+            items = raw
+        elif isinstance(raw, dict) and raw.get("id") and raw.get("key"):
+            items = [raw]
+        else:
+            return []
+        result: list[dict[str, str]] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            aid = str(entry.get("id") or "").strip()
+            akey = str(entry.get("key") or "").strip()
+            ahash = str(entry.get("hash") or "").strip()
+            if aid and akey:
+                result.append({"id": aid, "key": akey, "hash": ahash})
+        return result
+
+    @classmethod
+    def save_association(cls, assoc_path: Path, assoc: dict[str, str]) -> list[dict[str, str]]:
+        """Persist or update a KeePassXC association atomically with 0600 permissions."""
+        existing = cls.load_associations(assoc_path)
+        new_entry = {
+            "id": str(assoc["id"]).strip(),
+            "key": str(assoc["key"]).strip(),
+            "hash": str(assoc.get("hash") or "").strip(),
+        }
+        updated: list[dict[str, str]] = []
+        replaced = False
+        for cur in existing:
+            same_hash = bool(new_entry["hash"] and cur.get("hash") == new_entry["hash"])
+            same_pair = cur.get("id") == new_entry["id"] and cur.get("key") == new_entry["key"]
+            if same_hash or same_pair:
+                if not replaced:
+                    updated.append(new_entry)
+                    replaced = True
+            else:
+                updated.append(cur)
+        if not replaced:
+            updated.append(new_entry)
+
+        assoc_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = assoc_path.parent / f".{assoc_path.name}.{os.getpid()}.tmp"
+        payload = json.dumps({"associations": updated}, indent=2) + "\n"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, assoc_path)
+            os.chmod(assoc_path, 0o600)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise
+        return updated
+
+    def connect(self) -> None:
+        """Open the BrowserServer socket and perform the change-public-keys handshake."""
+        if self.is_connected:
+            return
+        box_cls, priv_cls, pub_cls, nacl_random = _import_pynacl()
+        self._private_key = priv_cls.generate()
+        self._public_key_b64 = base64.b64encode(bytes(self._private_key.public_key)).decode("ascii")
+        self._client_id = base64.b64encode(nacl_random(24)).decode("ascii")
+        self._recv_buf.clear()
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout_s)
+        try:
+            sock.connect(self.socket_path)
+            self._sock = sock
+            nonce = nacl_random(box_cls.NONCE_SIZE)
+            resp = self._send_raw(
+                {
+                    "action": "change-public-keys",
+                    "publicKey": self._public_key_b64,
+                    "nonce": base64.b64encode(nonce).decode("ascii"),
+                    "clientID": self._client_id,
+                }
+            )
+            self._check_error(resp, "change-public-keys")
+            server_pk_b64 = str(resp.get("publicKey") or "")
+            if resp.get("success") != "true" or not server_pk_b64:
+                raise KeePassXCError(
+                    "KeePassXC public key exchange failed.",
+                    code=str(resp.get("errorCode") or ""),
+                    action="change-public-keys",
+                )
+            server_pk = pub_cls(base64.b64decode(server_pk_b64))
+            self._box = box_cls(self._private_key, server_pk)
+            self._server_version = str(resp.get("version") or "")
+        except Exception:
+            self.close()
+            raise
+
+    def _send_raw(
+        self, payload: dict[str, Any], *, timeout_s: float | None = None
+    ) -> dict[str, Any]:
+        if self._sock is None:
+            raise ConnectionError("KeePassXC socket is not connected.")
+        sock = self._sock
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if timeout_s is not None:
+            sock.settimeout(timeout_s)
+        try:
+            sock.sendall(raw)
+            return self._recv_json(sock)
+        finally:
+            if timeout_s is not None and self._sock is sock:
+                try:
+                    sock.settimeout(self.timeout_s)
+                except OSError:
+                    pass
+
+    def _recv_json(self, sock: socket.socket) -> dict[str, Any]:
+        decoder = json.JSONDecoder()
+        while True:
+            if self._recv_buf:
+                try:
+                    text = self._recv_buf.decode("utf-8")
+                except UnicodeDecodeError:
+                    text = ""
+                if text:
+                    stripped = text.lstrip()
+                    lead_len = len(text) - len(stripped)
+                    if stripped:
+                        try:
+                            obj, end_idx = decoder.raw_decode(stripped)
+                        except json.JSONDecodeError:
+                            pass
+                        else:
+                            consumed = len(text[: lead_len + end_idx].encode("utf-8"))
+                            del self._recv_buf[:consumed]
+                            if not isinstance(obj, dict):
+                                raise KeePassXCError("Unexpected non-object JSON from KeePassXC.")
+                            return obj
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("KeePassXC BrowserServer closed the connection.")
+            self._recv_buf.extend(chunk)
+
+    def _check_error(self, resp: dict[str, Any], action: str) -> None:
+        if "error" in resp or "errorCode" in resp or resp.get("success") == "false":
+            code = str(resp.get("errorCode") or "")
+            err = str(resp.get("error") or f"KeePassXC '{action}' failed")
+            if _is_kpxc_locked_error(err, code):
+                self._verified_assoc = None
+                raise KeystoreLockedError(f"{err} (code {code})" if code else err)
+            raise KeePassXCError(err, code=code, action=action)
+
+    def _request(
+        self,
+        action: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        trigger_unlock: bool = False,
+        timeout_s: float | None = None,
+        include_inner_nonce: bool = False,
+    ) -> dict[str, Any]:
+        box_cls, _, _, nacl_random = _import_pynacl()
+        reused = self.is_connected
+        for attempt in range(2):
+            self.connect()
+            assert self._box is not None
+            nonce = nacl_random(box_cls.NONCE_SIZE)
+            nonce_b64 = base64.b64encode(nonce).decode("ascii")
+            inner: dict[str, Any] = {"action": action}
+            if payload:
+                inner.update(payload)
+            if include_inner_nonce:
+                inner["nonce"] = nonce_b64
+            ciphertext = self._box.encrypt(
+                json.dumps(inner, separators=(",", ":")).encode("utf-8"), nonce
+            ).ciphertext
+            envelope: dict[str, Any] = {
+                "action": action,
+                "message": base64.b64encode(ciphertext).decode("ascii"),
+                "nonce": nonce_b64,
+                "clientID": self._client_id,
+            }
+            if trigger_unlock:
+                envelope["triggerUnlock"] = "true"
+            try:
+                resp = self._send_raw(envelope, timeout_s=timeout_s)
+                break
+            except (BrokenPipeError, ConnectionResetError, ConnectionError):
+                self.close()
+                if reused and attempt == 0:
+                    reused = False
+                    continue
+                raise
+
+        if "error" in resp or "errorCode" in resp:
+            self._check_error(resp, action)
+        msg_b64 = resp.get("message")
+        resp_nonce_b64 = resp.get("nonce")
+        if not msg_b64 or not resp_nonce_b64:
+            self._check_error(resp, action)
+            raise KeePassXCError(
+                f"Malformed encrypted response from KeePassXC for '{action}'.",
+                action=action,
+            )
+        assert self._box is not None
+        plaintext = self._box.decrypt(
+            base64.b64decode(str(msg_b64)),
+            base64.b64decode(str(resp_nonce_b64)),
+        )
+        data = json.loads(plaintext.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise KeePassXCError(
+                f"Unexpected decrypted payload from KeePassXC for '{action}'.",
+                action=action,
+            )
+        self._check_error(data, action)
+        return data
+
+    def test_associate(
+        self,
+        assoc_id: str,
+        assoc_key: str,
+        *,
+        trigger_unlock: bool = False,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Verify an existing association key against the currently open database."""
+        return self._request(
+            "test-associate",
+            {"id": assoc_id, "key": assoc_key},
+            trigger_unlock=trigger_unlock,
+            timeout_s=timeout_s,
+        )
+
+    def associate(
+        self,
+        *,
+        trigger_unlock: bool = True,
+        timeout_s: float = 120.0,
+    ) -> dict[str, str]:
+        """Associate with KeePassXC and persist the resulting key to 0600 JSON."""
+        _, priv_cls, _, _ = _import_pynacl()
+        self.connect()
+        id_pk = priv_cls.generate().public_key
+        id_key_b64 = base64.b64encode(bytes(id_pk)).decode("ascii")
+        resp = self._request(
+            "associate",
+            {"key": self._public_key_b64, "idKey": id_key_b64},
+            trigger_unlock=trigger_unlock,
+            timeout_s=timeout_s,
+        )
+        assoc_id = str(resp.get("id") or "").strip()
+        if not assoc_id:
+            raise KeePassXCError("KeePassXC association did not return an ID.", action="associate")
+        assoc = {
+            "id": assoc_id,
+            "key": id_key_b64,
+            "hash": str(resp.get("hash") or "").strip(),
+        }
+        self.save_association(self.assoc_path, assoc)
+        self._verified_assoc = assoc
+        return assoc
+
+    def ensure_associated(
+        self,
+        *,
+        trigger_unlock: bool = False,
+        timeout_s: float | None = None,
+    ) -> dict[str, str]:
+        """Verify and cache a valid association for the active database."""
+        if self._verified_assoc is not None and self.is_connected:
+            return self._verified_assoc
+        associations = self.load_associations(self.assoc_path)
+        if not associations:
+            raise RuntimeError(
+                f"No KeePassXC association found at {self.assoc_path}. "
+                "Run 'sandbox-ctl secret setup' to associate with KeePassXC."
+            )
+        last_err: Exception | None = None
+        for idx, assoc in enumerate(associations):
+            try:
+                resp = self.test_associate(
+                    assoc["id"],
+                    assoc["key"],
+                    trigger_unlock=trigger_unlock if idx == 0 else False,
+                    timeout_s=timeout_s,
+                )
+            except KeePassXCError as exc:
+                if exc.code == "8":
+                    last_err = exc
+                    continue
+                raise
+            verified = {
+                "id": str(resp.get("id") or assoc["id"]),
+                "key": assoc["key"],
+                "hash": str(resp.get("hash") or assoc.get("hash") or ""),
+            }
+            if verified["hash"] and verified["hash"] != assoc.get("hash"):
+                self.save_association(self.assoc_path, verified)
+            self._verified_assoc = verified
+            return verified
+        detail = f" ({last_err})" if last_err else ""
+        raise RuntimeError(
+            f"Saved KeePassXC association(s) in {self.assoc_path} are not valid for the active "
+            f"database{detail}. Run 'sandbox-ctl secret setup' to associate."
+        )
+
+    def get_logins(
+        self,
+        url: str,
+        *,
+        trigger_unlock: bool = False,
+        timeout_s: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query matching entries for a URL via encrypted get-logins."""
+        assoc = self.ensure_associated(trigger_unlock=trigger_unlock, timeout_s=timeout_s)
+        try:
+            resp = self._request(
+                "get-logins",
+                {
+                    "url": url,
+                    "keys": [{"id": assoc["id"], "key": assoc["key"]}],
+                },
+                trigger_unlock=trigger_unlock,
+                timeout_s=timeout_s,
+            )
+        except KeePassXCError as exc:
+            if exc.code == "15":
+                return []
+            raise
+        entries = resp.get("entries")
+        return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+    def get_totp(
+        self,
+        uuid: str,
+        *,
+        trigger_unlock: bool = False,
+        timeout_s: float | None = None,
+    ) -> str:
+        """Fetch the current TOTP code for an entry UUID via encrypted get-totp."""
+        self.ensure_associated(trigger_unlock=trigger_unlock, timeout_s=timeout_s)
+        resp = self._request(
+            "get-totp",
+            {"uuid": uuid},
+            trigger_unlock=trigger_unlock,
+            timeout_s=timeout_s,
+        )
+        totp = str(resp.get("totp") or "").strip()
+        if not totp:
+            raise RuntimeError(f"No TOTP returned for KeePassXC entry '{uuid}'.")
+        return totp
+
+    def get_database_groups(
+        self,
+        *,
+        trigger_unlock: bool = False,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Fetch the active KeePassXC database group hierarchy."""
+        self.ensure_associated(trigger_unlock=trigger_unlock, timeout_s=timeout_s)
+        return self._request(
+            "get-database-groups",
+            trigger_unlock=trigger_unlock,
+            timeout_s=timeout_s,
+        )
+
+    def create_new_group(
+        self,
+        group_name: str,
+        *,
+        trigger_unlock: bool = False,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Create a new group in the active KeePassXC database."""
+        self.ensure_associated(trigger_unlock=trigger_unlock, timeout_s=timeout_s)
+        return self._request(
+            "create-new-group",
+            {"groupName": group_name},
+            trigger_unlock=trigger_unlock,
+            timeout_s=timeout_s,
+        )
+
+    def set_login(
+        self,
+        *,
+        url: str,
+        login: str,
+        password: str,
+        group: str = "",
+        group_uuid: str = "",
+        uuid: str = "",
+        submit_url: str = "",
+        trigger_unlock: bool = False,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a login entry via encrypted set-login."""
+        assoc = self.ensure_associated(trigger_unlock=trigger_unlock, timeout_s=timeout_s)
+        payload: dict[str, Any] = {
+            "url": url,
+            "submitUrl": submit_url or url,
+            "id": assoc["id"],
+            "login": login,
+            "password": password,
+        }
+        if group:
+            payload["group"] = group
+        if group_uuid:
+            payload["groupUuid"] = group_uuid
+        if uuid:
+            payload["uuid"] = uuid
+        return self._request(
+            "set-login",
+            payload,
+            trigger_unlock=trigger_unlock,
+            timeout_s=timeout_s,
+            include_inner_nonce=True,
+        )
+
+
 class SecretResolver:
-    """In-memory KeePassXC / env / cmd secret resolver (adopts kpxc-secret natively)."""
+    """In-memory KeePassXC / env / cmd secret resolver using native PyNaCl protocol."""
 
     def __init__(
         self,
@@ -1095,6 +1665,25 @@ class SecretResolver:
         self._wait_unlock_s = max(0.0, float(wait_unlock_s))
         self._poll_interval_s = max(0.05, float(poll_interval_s))
         self._cache: dict[str, str] = {}
+        self._client: KeePassXCClient | None = None
+
+    def __enter__(self) -> SecretResolver:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Close any cached KeePassXC BrowserServer socket connection."""
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def find_socket(self, *, wait_s: float | None = None) -> str:
         """Locate the KeePassXC BrowserServer UNIX socket (optionally polling until wait_s)."""
@@ -1109,11 +1698,18 @@ class SecretResolver:
                 return env_sock
             uid = host_uid()
             user = os.environ.get("USER") or str(uid)
-            candidates = [
-                f"/run/user/{uid}/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer",
-                f"/run/user/{uid}/org.keepassxc.KeePassXC.BrowserServer",
-                f"/tmp/keepassxc-{user}.socket",
-            ]
+            xdg_run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+            candidates = list(
+                dict.fromkeys(
+                    [
+                        f"{xdg_run}/org.keepassxc.KeePassXC.BrowserServer",
+                        f"{xdg_run}/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer",
+                        f"/run/user/{uid}/org.keepassxc.KeePassXC.BrowserServer",
+                        f"/run/user/{uid}/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer",
+                        f"/tmp/keepassxc-{user}.socket",
+                    ]
+                )
+            )
             for sock in candidates:
                 if _is_socket(sock):
                     return sock
@@ -1135,52 +1731,25 @@ class SecretResolver:
 
     @staticmethod
     def dedicated_config_path() -> Path:
-        """Return the dedicated sandbox-ctl git-credential-keepassxc config path."""
-        return xdg_config_home() / "sandbox-ctl" / "git-credential-keepassxc"
+        """Return the dedicated sandbox-ctl KeePassXC association JSON path."""
+        return xdg_config_home() / "sandbox-ctl" / "keepassxc-association.json"
 
     def find_config(self) -> Path:
-        """Locate git-credential-keepassxc config file (preferring sandbox-ctl's dedicated config)."""
+        """Locate the KeePassXC association JSON path."""
         if self._config:
             return Path(self._config)
         env_cfg = os.environ.get("KPXC_CONFIG", "")
-        if env_cfg and Path(env_cfg).is_file():
+        if env_cfg:
             return Path(env_cfg)
-        dedicated = self.dedicated_config_path()
-        if dedicated.is_file():
-            return dedicated
-        home = Path(host_home())
-        legacy_candidates = [
-            xdg_config_home() / "git-credential-keepassxc",
-            Path(os.environ.get("REAL_HOME") or str(home / "real_home"))
-            / ".config"
-            / "git-credential-keepassxc",
-            home / ".config" / "git-credential-keepassxc",
-        ]
-        for cfg in legacy_candidates:
-            if cfg.is_file() and '"databases"' in cfg.read_text(encoding="utf-8", errors="ignore"):
-                return cfg
-        return dedicated
+        return self.dedicated_config_path()
 
-    def ensure_caller_whitelisted(self, cfg_file: Path) -> None:
-        """Restrict callers strictly to sandbox-ctl's Python interpreter."""
-        cfg_file.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
-        except Exception:
-            data = {}
-        uid, gid = os.getuid(), os.getgid()
-        allowed_paths: list[str] = []
-        for candidate in (os.path.realpath(sys.executable), sys.executable):
-            if candidate and os.path.exists(candidate) and candidate not in allowed_paths:
-                allowed_paths.append(candidate)
-
-        desired_callers = [
-            {"path": p, "uid": uid, "gid": gid, "canonicalize": False} for p in allowed_paths
-        ]
-        if data.get("callers") != desired_callers:
-            data["callers"] = desired_callers
-            cfg_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            os.chmod(cfg_file, 0o600)
+    def _get_client(self) -> KeePassXCClient:
+        if self._client is not None:
+            return self._client
+        sock = self.find_socket()
+        assoc_path = self.find_config()
+        self._client = KeePassXCClient(sock, assoc_path)
+        return self._client
 
     @staticmethod
     def normalize_uri(uri: str) -> str:
@@ -1218,39 +1787,18 @@ class SecretResolver:
 
     @staticmethod
     def _is_locked_error(msg: str) -> bool:
-        low = msg.lower()
-        return any(
-            pat in low
-            for pat in (
-                "databasenotopened",
-                "database not opened",
-                "database is locked",
-                "datenbank nicht geöffnet",
-                "not unlocked",
-                "locked",
-                "failed to get database hash",
-            )
-        )
+        return _is_kpxc_locked_error(msg)
 
-    def _run_kpxc(
+    def _with_unlock_retry(
         self,
-        base_args: list[str],
-        sub_args: list[str],
-        cred_input: str,
         target: str,
-    ) -> subprocess.CompletedProcess[str]:
-        res = subprocess.run(
-            [*base_args, *sub_args],
-            input=cred_input,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0:
-            return res
-        err_msg = res.stderr.strip() or res.stdout.strip()
-        if not self._is_locked_error(err_msg):
-            return res
+        op: Callable[[KeePassXCClient, bool, float | None], _T],
+    ) -> _T:
+        client = self._get_client()
+        try:
+            return op(client, False, None)
+        except KeystoreLockedError as exc:
+            err_msg = str(exc)
 
         no_unlock = os.environ.get("SANDBOX_SECRET_NO_UNLOCK") == "1"
         can_prompt = sys.stdin.isatty() or bool(
@@ -1270,54 +1818,43 @@ class SecretResolver:
                     break
                 if not prompted and not no_unlock:
                     prompted = True
-                    wait_secs = max(1, min(15, int(remaining)))
-                    retry = subprocess.run(
-                        [*base_args, "--unlock", f"{wait_secs},1000", *sub_args],
-                        input=cred_input,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if retry.returncode == 0:
-                        return retry
-                    err_msg = retry.stderr.strip() or retry.stdout.strip()
-                    if not self._is_locked_error(err_msg):
-                        return retry
+                    wait_secs = max(1.0, min(15.0, remaining))
+                    try:
+                        return op(client, True, wait_secs)
+                    except KeystoreLockedError as exc:
+                        err_msg = str(exc)
+                    except TimeoutError as exc:
+                        err_msg = str(exc)
+                        client.close()
                 else:
                     time.sleep(min(self._poll_interval_s, max(0.0, deadline - time.monotonic())))
-                    retry = subprocess.run(
-                        [*base_args, *sub_args],
-                        input=cred_input,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if retry.returncode == 0:
-                        return retry
-                    err_msg = retry.stderr.strip() or retry.stdout.strip()
-                    if not self._is_locked_error(err_msg):
-                        return retry
+                    try:
+                        return op(client, False, None)
+                    except KeystoreLockedError as exc:
+                        err_msg = str(exc)
+                    except TimeoutError as exc:
+                        err_msg = str(exc)
+                        client.close()
             raise KeystoreLockedError(
-                f"KeePassXC database remained locked after {int(self._wait_unlock_s)}s while resolving '{target}'. ({err_msg})"
+                f"KeePassXC database remained locked after {int(self._wait_unlock_s)}s "
+                f"while resolving '{target}'. ({err_msg})"
             )
 
         if can_prompt and not no_unlock:
             print(
-                f"Warning: KeePassXC database is locked while resolving '{target}'. Requesting unlock (waiting up to 30s)...",
+                f"Warning: KeePassXC database is locked while resolving '{target}'. "
+                "Requesting unlock (waiting up to 30s)...",
                 file=sys.stderr,
             )
-            retry = subprocess.run(
-                [*base_args, "--unlock", "30,1000", *sub_args],
-                input=cred_input,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if retry.returncode == 0:
-                return retry
-            err_msg = retry.stderr.strip() or retry.stdout.strip()
+            try:
+                return op(client, True, 30.0)
+            except (KeystoreLockedError, TimeoutError) as exc:
+                err_msg = str(exc)
+                if isinstance(exc, TimeoutError):
+                    client.close()
         raise KeystoreLockedError(
-            f"KeePassXC database is locked while resolving '{target}'. Unlock KeePassXC and retry. ({err_msg})"
+            f"KeePassXC database is locked while resolving '{target}'. "
+            f"Unlock KeePassXC and retry. ({err_msg})"
         )
 
     @classmethod
@@ -1363,6 +1900,43 @@ class SecretResolver:
             username, host = host.split("@", 1)
         return group.strip(), username.strip(), host.strip(), field_name.strip()
 
+    @staticmethod
+    def _select_entry(
+        entries: list[dict[str, Any]],
+        *,
+        group: str,
+        username: str,
+        target: str,
+    ) -> dict[str, Any]:
+        matches = entries
+        if group:
+            matches = [e for e in matches if _matches_kpxc_group(e.get("group"), group)]
+        if username:
+            matches = [e for e in matches if str(e.get("login") or "") == username]
+        if not matches:
+            detail = f"target='{target}'"
+            if group:
+                detail += f", group='{group}'"
+            if username:
+                detail += f", username='{username}'"
+            raise RuntimeError(f"No matching KeePassXC entry found ({detail}).")
+        return matches[0]
+
+    def associate(self) -> dict[str, str]:
+        """Associate sandbox-ctl with KeePassXC and persist the key to 0600 JSON."""
+        client = self._get_client()
+        no_unlock = os.environ.get("SANDBOX_SECRET_NO_UNLOCK") == "1"
+        return client.associate(trigger_unlock=not no_unlock)
+
+    def list_groups(self) -> dict[str, Any]:
+        """Return the KeePassXC database group hierarchy."""
+        return self._with_unlock_retry(
+            "database groups",
+            lambda c, unlock, timeout: c.get_database_groups(
+                trigger_unlock=unlock, timeout_s=timeout
+            ),
+        )
+
     def store_kpxc(
         self,
         uri: str,
@@ -1371,11 +1945,11 @@ class SecretResolver:
         group_override: str = "",
         user_override: str = "",
     ) -> tuple[str, str, str]:
-        """Store or update a KeePassXC entry via git-credential-keepassxc store."""
+        """Store or update a KeePassXC entry via native set-login."""
         group, parsed_user, host, field_name = self.parse_kpxc_spec(uri)
         if field_name != "password":
             raise RuntimeError(
-                f"Cannot store custom field ':{field_name}' via git-credential-keepassxc store; "
+                f"Cannot store custom field ':{field_name}' via KeePassXC set-login; "
                 "store uses standard username/password entries."
             )
         final_group = group_override.strip() or group
@@ -1383,96 +1957,126 @@ class SecretResolver:
         if not host:
             raise RuntimeError(f"Missing host in KeePassXC target '{uri}'")
 
-        sock = self.find_socket()
-        cfg_file = self.find_config()
-        self.ensure_caller_whitelisted(cfg_file)
+        query_url = host if "://" in host else f"https://{host}"
 
-        cred_input = f"protocol=https\nhost={host}\nusername={final_user}\npassword={secret}\n\n"
-        base_args = ["git-credential-keepassxc", "-c", str(cfg_file), "-s", sock]
-        sub_args = ["store"]
-        if final_group:
-            sub_args.extend(["--group", final_group, "--create-in", final_group])
+        def _do_store(
+            client: KeePassXCClient, trigger_unlock: bool, timeout_s: float | None
+        ) -> None:
+            existing_uuid = ""
+            entries = client.get_logins(
+                query_url, trigger_unlock=trigger_unlock, timeout_s=timeout_s
+            )
+            for entry in entries:
+                if final_group and not _matches_kpxc_group(entry.get("group"), final_group):
+                    continue
+                if str(entry.get("login") or "") == final_user and entry.get("uuid"):
+                    existing_uuid = str(entry["uuid"])
+                    break
 
-        res = self._run_kpxc(base_args, sub_args, cred_input, host)
-        if res.returncode != 0:
-            err = res.stderr.strip() or res.stdout.strip()
-            raise RuntimeError(f"Failed to store '{host}' in KeePassXC: {err}")
+            group_uuid = ""
+            if not existing_uuid and final_group:
+                try:
+                    grp_resp = client.get_database_groups()
+                    root = grp_resp.get("groups")
+                    nodes = root.get("groups") if isinstance(root, dict) else root
+                    group_uuid = _find_group_uuid_in_tree(nodes, final_group)
+                    if not group_uuid:
+                        created = client.create_new_group(final_group)
+                        group_uuid = str(created.get("uuid") or "")
+                except KeePassXCError:
+                    group_uuid = ""
+
+            client.set_login(
+                url=query_url,
+                login=final_user,
+                password=secret,
+                group=final_group,
+                group_uuid=group_uuid,
+                uuid=existing_uuid,
+                trigger_unlock=trigger_unlock,
+                timeout_s=timeout_s,
+            )
+
+        self._with_unlock_retry(host, _do_store)
+        self._cache.clear()
         return final_group, final_user, host
 
     def _resolve_kpxc(self, spec: str) -> str:
+        raw_spec = spec
         field_name = "password"
-        match = re.match(r"^(.*):([^/:]+)$", spec)
+        match = re.match(r"^(.*):([^/:]+)$", raw_spec)
         if match:
-            spec, field_name = match.group(1), match.group(2)
+            raw_spec, field_name = match.group(1), match.group(2)
 
         group = ""
-        url_match = re.match(r"^(.*)/(https?://.+)$", spec)
+        url_match = re.match(r"^(.*)/(https?://.+)$", raw_spec)
         if url_match:
             group = url_match.group(1).rsplit("/", 1)[-1]
             target = url_match.group(2)
-        elif spec.startswith(("http://", "https://")):
-            target = spec
-        elif "/" in spec:
-            group_path, target = spec.rsplit("/", 1)
+        elif raw_spec.startswith(("http://", "https://")):
+            target = raw_spec
+        elif "/" in raw_spec:
+            group_path, target = raw_spec.rsplit("/", 1)
             group = group_path.rsplit("/", 1)[-1]
         else:
-            target = spec
+            target = raw_spec
 
+        target = target.strip()
         if not target:
             raise RuntimeError(f"Missing target in KeePassXC URI: kpxc://{spec}")
 
+        username = ""
         if "://" in target:
-            cred_input = f"url={target}\n"
+            query_url = target
         elif "@" in target:
-            user_part, host_part = target.split("@", 1)
-            cred_input = f"protocol=https\nhost={host_part}\nusername={user_part}\n"
-        elif "." in target or "localhost" in target:
-            cred_input = f"host={target}\nurl=https://{target}\n"
+            username, host_part = target.split("@", 1)
+            query_url = f"https://{host_part.strip()}"
         else:
-            cred_input = f"host={target}\nurl=https://{target}\npath={target}\n"
+            query_url = f"https://{target}"
 
-        sock = self.find_socket()
-        cfg_file = self.find_config()
-        self.ensure_caller_whitelisted(cfg_file)
-
-        args = ["git-credential-keepassxc", "-c", str(cfg_file), "-s", sock]
-        if group:
-            args.extend(["--group", group])
-
-        if field_name.lower() == "totp":
-            res = self._run_kpxc(args, ["get", "--totp"], cred_input, target)
-            if res.returncode != 0:
-                raise RuntimeError(
-                    f"KeePassXC TOTP lookup failed for '{target}': {res.stderr.strip()}"
-                )
-            for line in res.stdout.splitlines():
-                if line.startswith("password="):
-                    return line.split("=", 1)[1].strip()
-            raise RuntimeError(f"No TOTP returned for '{target}'.")
-
-        res = self._run_kpxc(args, ["get", "--advanced-fields", "--json"], cred_input, target)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"KeePassXC lookup failed for '{target}': {res.stderr.strip() or res.stdout.strip()}"
+        def _do_lookup(
+            client: KeePassXCClient, trigger_unlock: bool, timeout_s: float | None
+        ) -> str:
+            entries = client.get_logins(
+                query_url, trigger_unlock=trigger_unlock, timeout_s=timeout_s
             )
+            entry = self._select_entry(
+                entries, group=group.strip(), username=username.strip(), target=target
+            )
+            if field_name.lower() == "totp":
+                uuid = str(entry.get("uuid") or "")
+                if not uuid:
+                    raise RuntimeError(
+                        f"KeePassXC entry for '{target}' has no UUID for TOTP lookup."
+                    )
+                return client.get_totp(uuid)
+            val = self._extract_field(entry, field_name, query_url=query_url)
+            if val is None:
+                raise RuntimeError(
+                    f"Field '{field_name}' not found in KeePassXC entry for '{target}'."
+                )
+            return str(val)
 
-        raw = res.stdout.strip()
-        start = raw.find("{")
-        if start == -1:
-            raise RuntimeError(f"Invalid JSON from git-credential-keepassxc for '{target}'.")
-        data = json.loads(raw[start:])
-        val = self._extract_field(data, field_name)
-        if val is None:
-            raise RuntimeError(f"Field '{field_name}' not found in KeePassXC entry for '{target}'.")
-        return str(val)
+        return self._with_unlock_retry(target, _do_lookup)
 
     @staticmethod
-    def _extract_field(data: dict[str, Any], field_name: str) -> Any:
+    def _extract_field(data: dict[str, Any], field_name: str, *, query_url: str = "") -> Any:
         fl = field_name.lower()
-        if fl in ("password", "username", "url"):
-            return data.get(fl)
-        adv = data.get("string_fields") or data.get("advanced") or {}
-        if not isinstance(adv, dict):
+        if fl == "password":
+            return data.get("password")
+        if fl in ("username", "login"):
+            return data["login"] if "login" in data else data.get("username")
+        if fl == "url":
+            return data.get("url") or query_url or None
+        raw_fields = data.get("stringFields") or data.get("string_fields") or data.get("advanced")
+        adv: dict[str, Any] = {}
+        if isinstance(raw_fields, list):
+            for item in raw_fields:
+                if isinstance(item, dict):
+                    adv.update(item)
+        elif isinstance(raw_fields, dict):
+            adv = raw_fields
+        else:
             return None
         if field_name in adv:
             return adv[field_name]
@@ -2231,11 +2835,11 @@ def run_sandbox(
         engine = "systemd" if is_systemd_running() else "bwrap"
 
     try:
-        resolved_secrets = (
-            SecretResolver().resolve_map(profile.secrets)
-            if (resolve_secrets and profile.secrets)
-            else {}
-        )
+        if resolve_secrets and profile.secrets:
+            with SecretResolver() as resolver:
+                resolved_secrets = resolver.resolve_map(profile.secrets)
+        else:
+            resolved_secrets = {}
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -3356,175 +3960,173 @@ def _extract_common_flags(
 
 
 def cmd_secret(args: list[str]) -> int:
-    """Manage dedicated KeePassXC config & secrets (install/sync, uninstall/unsync, status, get, add/set, groups/ls, export, run)."""
+    """Manage native KeePassXC association & secrets (setup/associate, uninstall, status, get, add/set, groups/ls, export, run)."""
     if not args:
         print(
-            "Usage: sandbox-ctl secret <install|sync|uninstall|unsync|status|get|add|set|groups|ls|export|run> [args...]",
+            "Usage: sandbox-ctl secret <setup|associate|install|sync|uninstall|unsync|status|get|add|set|groups|ls|export|run> [args...]",
             file=sys.stderr,
         )
         return 1
 
     action = args[0]
     rest = args[1:]
-    resolver = SecretResolver()
-    cfg_file = resolver.dedicated_config_path()
 
-    if action == "get":
-        if not rest:
-            print("Usage: sandbox-ctl secret get <URI>", file=sys.stderr)
-            return 1
-        sys.stdout.write(resolver.resolve(rest[0]))
-        return 0
+    with SecretResolver() as resolver:
+        cfg_file = resolver.find_config()
 
-    if action in ("add", "set"):
-        ap = argparse.ArgumentParser(prog=f"sandbox-ctl secret {action}")
-        ap.add_argument(
-            "target",
-            help="Entry URI or host (e.g. kpxc://mypai/mypai@dagu.localhost or dagu.localhost)",
-        )
-        ap.add_argument("-g", "--group", default="", help="Override KeePassXC group name")
-        ap.add_argument(
-            "-u", "--user", default="", help="Override username (default: parsed or 'mypai')"
-        )
-        ap.add_argument("--secret", default=None, help="Secret value (otherwise prompt or stdin)")
-        ap.add_argument(
-            "--generate",
-            nargs="?",
-            const=32,
-            type=int,
-            default=None,
-            metavar="BYTES",
-            help="Generate a random hex secret (default: 32 bytes = 64 hex chars)",
-        )
-        ns = ap.parse_args(rest)
-
-        if ns.generate is not None:
-            secret_val = _secrets.token_hex(ns.generate)
-        elif ns.secret is not None:
-            secret_val = ns.secret
-        elif sys.stdin.isatty():
-            secret_val = getpass.getpass(f"Secret value for '{ns.target}': ")
-        else:
-            secret_val = sys.stdin.read().rstrip("\r\n")
-
-        if not secret_val:
-            print("Error: Secret value cannot be empty.", file=sys.stderr)
-            return 1
-
-        group, username, host = resolver.store_kpxc(
-            ns.target,
-            secret_val,
-            group_override=ns.group,
-            user_override=ns.user,
-        )
-        prefix = f"kpxc://{group}/" if group else "kpxc://"
-        print("Stored entry in KeePassXC:")
-        print(f"  group        : {group or '(default)'}")
-        print(f"  username     : {username}")
-        print(f"  host         : {host}")
-        print(f"  password URI : {prefix}{username}@{host}")
-        return 0
-
-    if action in ("groups", "ls"):
-        sock = resolver.find_socket()
-        cfg_use = resolver.find_config()
-        resolver.ensure_caller_whitelisted(cfg_use)
-        cmd = ["git-credential-keepassxc", "-c", str(cfg_use), "-s", sock, "groups"]
-        if "--raw" in rest:
-            cmd.append("--raw")
-        return subprocess.run(cmd, check=False).returncode
-
-    if action == "export":
-        if not rest:
-            print("Usage: sandbox-ctl secret export KEY=URI [KEY=URI ...]", file=sys.stderr)
-            return 1
-        for pair in rest:
-            if "=" not in pair:
-                print(f"Error: Invalid KEY=URI pair '{pair}'.", file=sys.stderr)
+        if action == "get":
+            if not rest:
+                print("Usage: sandbox-ctl secret get <URI>", file=sys.stderr)
                 return 1
-            key, uri = pair.split("=", 1)
-            val = resolver.resolve(uri)
-            print(f"export {key}={shlex.quote(val)}")
-        return 0
+            sys.stdout.write(resolver.resolve(rest[0]))
+            return 0
 
-    if action == "run":
-        secret_pairs: list[str] = []
-        cmd_tokens: list[str] = []
-        i = 0
-        while i < len(rest):
-            if rest[i] == "--":
-                cmd_tokens = rest[i + 1 :]
-                break
-            if rest[i] == "--secret" and i + 1 < len(rest):
-                secret_pairs.append(rest[i + 1])
-                i += 2
-            else:
-                cmd_tokens = rest[i:]
-                break
-        if not cmd_tokens:
-            print(
-                "Usage: sandbox-ctl secret run --secret KEY=URI [...] -- <cmd> [args...]",
-                file=sys.stderr,
+        if action in ("add", "set"):
+            ap = argparse.ArgumentParser(prog=f"sandbox-ctl secret {action}")
+            ap.add_argument(
+                "target",
+                help="Entry URI or host (e.g. kpxc://mypai/mypai@dagu.localhost or dagu.localhost)",
             )
-            return 1
-        env = dict(os.environ)
-        for pair in secret_pairs:
-            if "=" not in pair:
-                print(f"Error: Invalid --secret KEY=URI '{pair}'.", file=sys.stderr)
-                return 1
-            key, uri = pair.split("=", 1)
-            env[key] = resolver.resolve(uri)
-        os.execvpe(cmd_tokens[0], cmd_tokens, env)
-        return 0
+            ap.add_argument("-g", "--group", default="", help="Override KeePassXC group name")
+            ap.add_argument(
+                "-u", "--user", default="", help="Override username (default: parsed or 'mypai')"
+            )
+            ap.add_argument(
+                "--secret", default=None, help="Secret value (otherwise prompt or stdin)"
+            )
+            ap.add_argument(
+                "--generate",
+                nargs="?",
+                const=32,
+                type=int,
+                default=None,
+                metavar="BYTES",
+                help="Generate a random hex secret (default: 32 bytes = 64 hex chars)",
+            )
+            ns = ap.parse_args(rest)
 
-    if action in ("install", "sync"):
-        group = ""
-        i = 0
-        while i < len(rest):
-            if rest[i] == "--group" and i + 1 < len(rest):
-                group = rest[i + 1]
-                i += 2
+            if ns.generate is not None:
+                secret_val = _secrets.token_hex(ns.generate)
+            elif ns.secret is not None:
+                secret_val = ns.secret
+            elif sys.stdin.isatty():
+                secret_val = getpass.getpass(f"Secret value for '{ns.target}': ")
             else:
-                i += 1
-        sock = resolver.find_socket()
-        resolver.ensure_caller_whitelisted(cfg_file)
-        cmd = ["git-credential-keepassxc", "-c", str(cfg_file), "-s", sock, "configure"]
-        if group:
-            cmd.extend(["--group", group])
-        print(f"Pairing sandbox-ctl KeePassXC config at {cfg_file} (socket: {sock})...")
-        rc = subprocess.run(cmd, check=False).returncode
-        resolver.ensure_caller_whitelisted(cfg_file)
-        return rc
+                secret_val = sys.stdin.read().rstrip("\r\n")
 
-    if action in ("uninstall", "unsync"):
-        if cfg_file.is_file():
-            cfg_file.unlink()
-            print(f"Removed {cfg_file}")
-        else:
-            print(f"{cfg_file} is not installed (nothing to do).")
-        return 0
+            if not secret_val:
+                print("Error: Secret value cannot be empty.", file=sys.stderr)
+                return 1
 
-    if action == "status":
-        try:
+            group, username, host = resolver.store_kpxc(
+                ns.target,
+                secret_val,
+                group_override=ns.group,
+                user_override=ns.user,
+            )
+            prefix = f"kpxc://{group}/" if group else "kpxc://"
+            print("Stored entry in KeePassXC:")
+            print(f"  group        : {group or '(default)'}")
+            print(f"  username     : {username}")
+            print(f"  host         : {host}")
+            print(f"  password URI : {prefix}{username}@{host}")
+            return 0
+
+        if action in ("groups", "ls"):
+            data = resolver.list_groups()
+            if "--raw" in rest:
+                print(json.dumps(data, indent=2))
+            else:
+                root = data.get("groups")
+                nodes = root.get("groups") if isinstance(root, dict) else root
+                for line in _format_group_tree(nodes):
+                    print(line)
+            return 0
+
+        if action == "export":
+            if not rest:
+                print("Usage: sandbox-ctl secret export KEY=URI [KEY=URI ...]", file=sys.stderr)
+                return 1
+            for pair in rest:
+                if "=" not in pair:
+                    print(f"Error: Invalid KEY=URI pair '{pair}'.", file=sys.stderr)
+                    return 1
+                key, uri = pair.split("=", 1)
+                val = resolver.resolve(uri)
+                print(f"export {key}={shlex.quote(val)}")
+            return 0
+
+        if action == "run":
+            secret_pairs: list[str] = []
+            cmd_tokens: list[str] = []
+            i = 0
+            while i < len(rest):
+                if rest[i] == "--":
+                    cmd_tokens = rest[i + 1 :]
+                    break
+                if rest[i] == "--secret" and i + 1 < len(rest):
+                    secret_pairs.append(rest[i + 1])
+                    i += 2
+                else:
+                    cmd_tokens = rest[i:]
+                    break
+            if not cmd_tokens:
+                print(
+                    "Usage: sandbox-ctl secret run --secret KEY=URI [...] -- <cmd> [args...]",
+                    file=sys.stderr,
+                )
+                return 1
+            env = dict(os.environ)
+            for pair in secret_pairs:
+                if "=" not in pair:
+                    print(f"Error: Invalid --secret KEY=URI '{pair}'.", file=sys.stderr)
+                    return 1
+                key, uri = pair.split("=", 1)
+                env[key] = resolver.resolve(uri)
+            resolver.close()
+            os.execvpe(cmd_tokens[0], cmd_tokens, env)
+            return 0
+
+        if action in ("setup", "associate", "install", "sync"):
             sock = resolver.find_socket()
-            print(f"KeePassXC Socket: CONNECTED ({sock})")
-        except RuntimeError as exc:
-            print(f"KeePassXC Socket: UNAVAILABLE ({exc})")
-        if cfg_file.is_file():
+            print(f"Associating sandbox-ctl with KeePassXC at {cfg_file} (socket: {sock})...")
+            print("Accept the association prompt in KeePassXC (suggested name: sandbox-ctl).")
+            assoc = resolver.associate()
+            hash_short = assoc["hash"][:12] if assoc.get("hash") else "(unknown)"
+            print(f"Associated: id={assoc['id']} hash={hash_short} ({cfg_file})")
+            return 0
+
+        if action in ("uninstall", "unsync"):
+            if cfg_file.is_file():
+                cfg_file.unlink()
+                print(f"Removed {cfg_file}")
+            else:
+                print(f"{cfg_file} is not installed (nothing to do).")
+            return 0
+
+        if action == "status":
+            sock: str | None = None
             try:
-                data = json.loads(cfg_file.read_text(encoding="utf-8"))
-            except Exception:
-                data = {}
-            dbs = [d.get("id", "?") for d in (data.get("databases") or []) if isinstance(d, dict)]
-            callers = [
-                c.get("path", "?") for c in (data.get("callers") or []) if isinstance(c, dict)
-            ]
-            print(f"Config: INSTALLED ({cfg_file})")
-            print(f"Paired databases: {dbs or 'none'}")
-            print(f"Allowed callers: {callers}")
-        else:
-            print(f"Config: NOT INSTALLED ({cfg_file})")
-        return 0
+                sock = resolver.find_socket()
+                print(f"KeePassXC Socket: CONNECTED ({sock})")
+            except RuntimeError as exc:
+                print(f"KeePassXC Socket: UNAVAILABLE ({exc})")
+            associations = KeePassXCClient.load_associations(cfg_file)
+            if cfg_file.is_file():
+                ids = [a["id"] for a in associations]
+                print(f"Config: INSTALLED ({cfg_file})")
+                print(f"Paired databases: {ids or 'none'}")
+                if sock and associations:
+                    try:
+                        verified = resolver._get_client().ensure_associated(trigger_unlock=False)
+                        print(f"Association: VERIFIED ({verified['id']})")
+                    except KeystoreLockedError:
+                        print("Association: DATABASE LOCKED")
+                    except RuntimeError as exc:
+                        print(f"Association: UNVERIFIED ({exc})")
+            else:
+                print(f"Config: NOT INSTALLED ({cfg_file})")
+            return 0
 
     print(f"Error: Unknown secret action '{action}'.", file=sys.stderr)
     return 1
@@ -3596,7 +4198,8 @@ def cmd_secret_run(args: list[str]) -> int:
         secrets_map = merge_env(cfg.secrets, cfg.service.secrets)
 
     try:
-        resolved = SecretResolver(wait_unlock_s=wait_unlock_s).resolve_map(secrets_map)
+        with SecretResolver(wait_unlock_s=wait_unlock_s) as resolver:
+            resolved = resolver.resolve_map(secrets_map)
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -3725,85 +4328,86 @@ def cmd_secret_export(
         app_name = app_name_or_args
 
     cfg = load_config(app_name)
-    resolver = SecretResolver(wait_unlock_s=wait_unlock_s)
-
     runtime_dir = (
         Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{host_uid()}") / "sandbox-ctl"
     )
     runtime_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(runtime_dir, 0o700)
 
-    if export_all and cfg.schema_version >= 2:
-        try:
-            for h_name, hlp in cfg.helpers.items():
-                if not hlp.enabled:
-                    continue
-                h_map = merge_env({}, hlp.secrets)
-                if h_map:
-                    _export_unit_secrets(
-                        resolver, runtime_dir, f"{h_name}.env", h_map, refresh=refresh
-                    )
-            for s_name, svc in cfg.services.items():
-                if not svc.enabled:
-                    continue
-                s_map = merge_env(cfg.secrets, svc.secrets)
-                if s_map:
-                    _export_unit_secrets(
-                        resolver, runtime_dir, f"{s_name}.env", s_map, refresh=refresh
-                    )
-        except RuntimeError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        return 0
+    with SecretResolver(wait_unlock_s=wait_unlock_s) as resolver:
+        if export_all and cfg.schema_version >= 2:
+            try:
+                for h_name, hlp in cfg.helpers.items():
+                    if not hlp.enabled:
+                        continue
+                    h_map = merge_env({}, hlp.secrets)
+                    if h_map:
+                        _export_unit_secrets(
+                            resolver, runtime_dir, f"{h_name}.env", h_map, refresh=refresh
+                        )
+                for s_name, svc in cfg.services.items():
+                    if not svc.enabled:
+                        continue
+                    s_map = merge_env(cfg.secrets, svc.secrets)
+                    if s_map:
+                        _export_unit_secrets(
+                            resolver, runtime_dir, f"{s_name}.env", s_map, refresh=refresh
+                        )
+            except RuntimeError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            return 0
 
-    if helper_name:
-        if helper_name not in cfg.helpers:
-            print(f"Error: Helper '{helper_name}' not found in '{cfg.name}'.", file=sys.stderr)
-            return 1
-        secrets_map = merge_env({}, cfg.helpers[helper_name].secrets)
-        try:
-            _export_unit_secrets(
-                resolver, runtime_dir, f"{helper_name}.env", secrets_map, refresh=refresh
-            )
-        except RuntimeError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        return 0
-
-    if service_name:
-        if service_name not in cfg.services:
-            print(f"Error: Service '{service_name}' not found in '{cfg.name}'.", file=sys.stderr)
-            return 1
-        secrets_map = merge_env(cfg.secrets, cfg.services[service_name].secrets)
-        try:
-            _export_unit_secrets(
-                resolver, runtime_dir, f"{service_name}.env", secrets_map, refresh=refresh
-            )
-        except RuntimeError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        return 0
-
-    # v1 single-service + sidecar secrets
-    secrets_map = merge_env(cfg.secrets, cfg.service.secrets)
-    try:
-        if secrets_map or not any(merge_env({}, sc.secrets) for sc in cfg.service.sidecars):
-            _export_unit_secrets(
-                resolver, runtime_dir, f"{cfg.name}.env", secrets_map, refresh=refresh
-            )
-        for sc in cfg.service.sidecars:
-            sc_map = merge_env({}, sc.secrets)
-            if sc_map:
+        if helper_name:
+            if helper_name not in cfg.helpers:
+                print(f"Error: Helper '{helper_name}' not found in '{cfg.name}'.", file=sys.stderr)
+                return 1
+            secrets_map = merge_env({}, cfg.helpers[helper_name].secrets)
+            try:
                 _export_unit_secrets(
-                    resolver,
-                    runtime_dir,
-                    f"{cfg.name}-sidecar-{sc.name}.env",
-                    sc_map,
-                    refresh=refresh,
+                    resolver, runtime_dir, f"{helper_name}.env", secrets_map, refresh=refresh
                 )
-    except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+            except RuntimeError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            return 0
+
+        if service_name:
+            if service_name not in cfg.services:
+                print(
+                    f"Error: Service '{service_name}' not found in '{cfg.name}'.", file=sys.stderr
+                )
+                return 1
+            secrets_map = merge_env(cfg.secrets, cfg.services[service_name].secrets)
+            try:
+                _export_unit_secrets(
+                    resolver, runtime_dir, f"{service_name}.env", secrets_map, refresh=refresh
+                )
+            except RuntimeError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            return 0
+
+        # v1 single-service + sidecar secrets
+        secrets_map = merge_env(cfg.secrets, cfg.service.secrets)
+        try:
+            if secrets_map or not any(merge_env({}, sc.secrets) for sc in cfg.service.sidecars):
+                _export_unit_secrets(
+                    resolver, runtime_dir, f"{cfg.name}.env", secrets_map, refresh=refresh
+                )
+            for sc in cfg.service.sidecars:
+                sc_map = merge_env({}, sc.secrets)
+                if sc_map:
+                    _export_unit_secrets(
+                        resolver,
+                        runtime_dir,
+                        f"{cfg.name}-sidecar-{sc.name}.env",
+                        sc_map,
+                        refresh=refresh,
+                    )
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
     return 0
 
 

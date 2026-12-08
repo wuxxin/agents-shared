@@ -3,16 +3,23 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.machinery
 import importlib.util
 import json
+import socket
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
+from nacl.public import Box, PrivateKey, PublicKey
 
 SANDBOX_CTL_PATH = Path(__file__).resolve().parent.parent / "scripts" / "sandbox-ctl"
 
@@ -45,6 +52,360 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_run))
     monkeypatch.delenv("SANDBOX_SUDO_ENABLED", raising=False)
     return home
+
+
+def _increment_nonce(nonce: bytes) -> bytes:
+    val = (int.from_bytes(nonce, "little") + 1) % (1 << (8 * len(nonce)))
+    return val.to_bytes(len(nonce), "little")
+
+
+class MockKeePassXCServer:
+    """Threaded PyNaCl mock KeePassXC BrowserServer over a real AF_UNIX socket."""
+
+    def __init__(
+        self,
+        *,
+        entries: list[dict[str, Any]] | None = None,
+        groups: list[dict[str, Any]] | None = None,
+        locked: bool = False,
+        unlock_after_locked_calls: int | None = None,
+        db_hash: str = "a1b2c3d4e5f60708",
+        assoc_name: str = "sandbox-ctl",
+    ) -> None:
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="kpxc-")
+        self.socket_path = str(Path(self._tmp_dir.name) / "browser.sock")
+        self.entries: list[dict[str, Any]] = list(entries or [])
+        self.groups: list[dict[str, Any]] = list(
+            groups
+            or [
+                {
+                    "name": "Root",
+                    "uuid": "grp-root",
+                    "children": [
+                        {"name": "mypai", "uuid": "grp-mypai", "children": []},
+                        {"name": "browser", "uuid": "grp-browser", "children": []},
+                    ],
+                }
+            ]
+        )
+        self.locked = locked
+        self.unlock_after_locked_calls = unlock_after_locked_calls
+        self.locked_calls = 0
+        self.db_hash = db_hash
+        self.assoc_name = assoc_name
+        self.associations: dict[str, str] = {}
+        self.connection_count = 0
+        self.actions: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._server_sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._next_uuid = 100
+
+    def start(self) -> MockKeePassXCServer:
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.socket_path)
+        srv.listen(8)
+        srv.settimeout(0.05)
+        self._server_sock = srv
+        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+            self._server_sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        self._tmp_dir.cleanup()
+
+    def __enter__(self) -> MockKeePassXCServer:
+        return self.start()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
+
+    def pre_associate(self, assoc_path: Path, *, assoc_id: str = "sandbox-ctl") -> dict[str, str]:
+        id_key_b64 = base64.b64encode(bytes(PrivateKey.generate().public_key)).decode("ascii")
+        self.associations[assoc_id] = id_key_b64
+        assoc = {"id": assoc_id, "key": id_key_b64, "hash": self.db_hash}
+        sctl.KeePassXCClient.save_association(assoc_path, assoc)
+        return assoc
+
+    def _serve_loop(self) -> None:
+        assert self._server_sock is not None
+        while not self._stop_event.is_set():
+            try:
+                conn, _ = self._server_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with self._lock:
+                self.connection_count += 1
+            t = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
+            t.start()
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        server_sk = PrivateKey.generate()
+        server_pk_b64 = base64.b64encode(bytes(server_sk.public_key)).decode("ascii")
+        box: Box | None = None
+        buf = bytearray()
+        decoder = json.JSONDecoder()
+        conn.settimeout(1.0)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    chunk = conn.recv(65536)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while buf:
+                    text = buf.decode("utf-8", errors="strict")
+                    stripped = text.lstrip()
+                    lead = len(text) - len(stripped)
+                    if not stripped:
+                        break
+                    try:
+                        req, end_idx = decoder.raw_decode(stripped)
+                    except json.JSONDecodeError:
+                        break
+                    consumed = len(text[: lead + end_idx].encode("utf-8"))
+                    del buf[:consumed]
+                    resp, box = self._process_message(req, server_sk, server_pk_b64, box)
+                    conn.sendall(json.dumps(resp, separators=(",", ":")).encode("utf-8"))
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _process_message(
+        self,
+        req: dict[str, Any],
+        server_sk: PrivateKey,
+        server_pk_b64: str,
+        box: Box | None,
+    ) -> tuple[dict[str, Any], Box | None]:
+        action = str(req.get("action") or "")
+        nonce_bytes = base64.b64decode(str(req["nonce"]))
+        resp_nonce = _increment_nonce(nonce_bytes)
+        resp_nonce_b64 = base64.b64encode(resp_nonce).decode("ascii")
+
+        if action == "change-public-keys":
+            client_pk = PublicKey(base64.b64decode(str(req["publicKey"])))
+            new_box = Box(server_sk, client_pk)
+            with self._lock:
+                self.actions.append((action, req, req))
+            return (
+                {
+                    "action": action,
+                    "publicKey": server_pk_b64,
+                    "nonce": resp_nonce_b64,
+                    "success": "true",
+                    "version": "2.7.9",
+                },
+                new_box,
+            )
+
+        assert box is not None
+        inner = json.loads(
+            box.decrypt(base64.b64decode(str(req["message"])), nonce_bytes).decode("utf-8")
+        )
+        with self._lock:
+            self.actions.append((action, req, inner))
+            if self.locked:
+                self.locked_calls += 1
+                if (
+                    self.unlock_after_locked_calls is not None
+                    and self.locked_calls > self.unlock_after_locked_calls
+                ):
+                    self.locked = False
+                else:
+                    return (
+                        {
+                            "action": action,
+                            "error": "Database not opened",
+                            "errorCode": "1",
+                        },
+                        box,
+                    )
+
+        payload = self._handle_action(action, inner, resp_nonce_b64)
+        ct = box.encrypt(
+            json.dumps(payload, separators=(",", ":")).encode("utf-8"), resp_nonce
+        ).ciphertext
+        return (
+            {
+                "action": action,
+                "message": base64.b64encode(ct).decode("ascii"),
+                "nonce": resp_nonce_b64,
+            },
+            box,
+        )
+
+    def _handle_action(
+        self, action: str, inner: dict[str, Any], resp_nonce_b64: str
+    ) -> dict[str, Any]:
+        if action == "associate":
+            id_key = str(inner["idKey"])
+            with self._lock:
+                self.associations[self.assoc_name] = id_key
+            return {
+                "action": action,
+                "id": self.assoc_name,
+                "hash": self.db_hash,
+                "nonce": resp_nonce_b64,
+                "success": "true",
+                "version": "2.7.9",
+            }
+
+        if action == "test-associate":
+            aid = str(inner.get("id") or "")
+            akey = str(inner.get("key") or "")
+            with self._lock:
+                ok = self.associations.get(aid) == akey
+            if not ok:
+                return {
+                    "action": action,
+                    "error": "Association failed",
+                    "errorCode": "8",
+                }
+            return {
+                "action": action,
+                "id": aid,
+                "hash": self.db_hash,
+                "nonce": resp_nonce_b64,
+                "success": "true",
+                "version": "2.7.9",
+            }
+
+        if action == "get-logins":
+            keys = inner.get("keys") or []
+            with self._lock:
+                valid = any(
+                    isinstance(k, dict) and self.associations.get(str(k.get("id"))) == k.get("key")
+                    for k in keys
+                )
+            if not valid:
+                return {"action": action, "error": "Association failed", "errorCode": "8"}
+            wanted_host = (urlparse(str(inner.get("url") or "")).hostname or "").lower()
+            matched: list[dict[str, Any]] = []
+            with self._lock:
+                for entry in self.entries:
+                    ehost = (urlparse(str(entry.get("url") or "")).hostname or "").lower()
+                    if ehost == wanted_host or str(entry.get("url") or "") == str(
+                        inner.get("url") or ""
+                    ):
+                        matched.append(
+                            {
+                                "login": entry.get("login", ""),
+                                "name": entry.get("name", ""),
+                                "password": entry.get("password", ""),
+                                "uuid": entry.get("uuid", ""),
+                                "group": entry.get("group", ""),
+                                "stringFields": entry.get("stringFields", []),
+                            }
+                        )
+            if not matched:
+                return {"action": action, "error": "No logins found", "errorCode": "15"}
+            return {
+                "action": action,
+                "count": len(matched),
+                "entries": matched,
+                "hash": self.db_hash,
+                "nonce": resp_nonce_b64,
+                "success": "true",
+            }
+
+        if action == "get-totp":
+            uuid = str(inner.get("uuid") or "")
+            with self._lock:
+                for entry in self.entries:
+                    if entry.get("uuid") == uuid and entry.get("totp"):
+                        return {
+                            "action": action,
+                            "totp": str(entry["totp"]),
+                            "nonce": resp_nonce_b64,
+                            "success": "true",
+                        }
+            return {"action": action, "totp": "", "nonce": resp_nonce_b64, "success": "true"}
+
+        if action == "get-database-groups":
+            with self._lock:
+                return {
+                    "action": action,
+                    "groups": {
+                        "defaultGroup": "KeePassXC-Browser Passwords",
+                        "defaultGroupAlwaysAllow": False,
+                        "groups": list(self.groups),
+                    },
+                    "nonce": resp_nonce_b64,
+                    "success": "true",
+                }
+
+        if action == "create-new-group":
+            gname = str(inner.get("groupName") or "")
+            with self._lock:
+                self._next_uuid += 1
+                guuid = f"grp-{self._next_uuid}"
+                self.groups[0]["children"].append({"name": gname, "uuid": guuid, "children": []})
+            return {
+                "action": action,
+                "name": gname,
+                "uuid": guuid,
+                "nonce": resp_nonce_b64,
+                "success": "true",
+            }
+
+        if action == "set-login":
+            uuid = str(inner.get("uuid") or "")
+            with self._lock:
+                if uuid:
+                    for entry in self.entries:
+                        if entry.get("uuid") == uuid:
+                            entry["login"] = str(inner.get("login") or "")
+                            entry["password"] = str(inner.get("password") or "")
+                            entry["url"] = str(inner.get("url") or "")
+                            if inner.get("group"):
+                                entry["group"] = str(inner["group"])
+                            return {
+                                "action": action,
+                                "count": 1,
+                                "nonce": resp_nonce_b64,
+                                "success": "true",
+                            }
+                self._next_uuid += 1
+                new_uuid = f"entry-{self._next_uuid}"
+                self.entries.append(
+                    {
+                        "uuid": new_uuid,
+                        "url": str(inner.get("url") or ""),
+                        "login": str(inner.get("login") or ""),
+                        "password": str(inner.get("password") or ""),
+                        "group": str(inner.get("group") or ""),
+                        "name": str(inner.get("url") or ""),
+                        "stringFields": [],
+                    }
+                )
+            return {
+                "action": action,
+                "count": 1,
+                "nonce": resp_nonce_b64,
+                "success": "true",
+            }
+
+        return {"action": action, "error": f"Unknown action: {action}", "errorCode": "12"}
 
 
 def test_merge_env_deletion_and_override() -> None:
@@ -256,93 +617,141 @@ def test_units_and_desktops_generation(isolated_home: Path) -> None:
 def test_secret_resolver_uri_and_kpxc(
     isolated_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Verify SecretResolver URIs, strict sandbox-ctl-only caller whitelist, and secret install/uninstall/status."""
+    """Verify native PyNaCl handshake, associate/test-associate, get-logins, get-totp, connection reuse, and CLI secret commands."""
     monkeypatch.setenv("UNIT_TEST_SECRET", "alpha123")
-    sock = isolated_home / "kpxc.sock"
-    sock.touch()
-    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "git-credential-keepassxc"
+    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "keepassxc-association.json"
 
-    resolver = sctl.SecretResolver(kpxc_socket=str(sock), kpxc_config=str(cfg_file))
-    assert resolver.resolve("env://UNIT_TEST_SECRET") == "alpha123"
-    assert resolver.resolve("cmd://echo hello-secret") == "hello-secret"
-    assert resolver.normalize_uri("github.com/KPH: ReadOnly") == "kpxc://github.com:ReadOnly"
+    entries = [
+        {
+            "uuid": "u-hf",
+            "url": "https://huggingface.co",
+            "login": "hf_user",
+            "password": "hf_password",
+            "group": "Root/browser",
+            "stringFields": [{"KPH: HF_TOKEN_READONLY": "hf_xyz"}],
+            "totp": "654321",
+        },
+        {
+            "uuid": "u-gh-ro",
+            "url": "https://harness.local",
+            "login": "github-readonly",
+            "password": "github_pat_distinct_value",
+            "group": "Root/mypai",
+            "stringFields": [],
+        },
+        {
+            "uuid": "u-hf-ro",
+            "url": "https://harness.local",
+            "login": "huggingface-readonly",
+            "password": "hf_distinct_value",
+            "group": "Root/mypai",
+            "stringFields": [],
+        },
+        {
+            "uuid": "u-wrong-group",
+            "url": "https://harness.local",
+            "login": "github-readonly",
+            "password": "wrong_group_value",
+            "group": "Root/other",
+            "stringFields": [],
+        },
+    ]
 
-    seen_inputs: list[str] = []
+    with MockKeePassXCServer(entries=entries) as server:
+        monkeypatch.setenv("KEEPASSXC_BROWSER_SOCKET_PATH", server.socket_path)
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if "input" in kwargs and isinstance(kwargs["input"], str):
-            seen_inputs.append(kwargs["input"])
-        if "configure" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if "--totp" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout="password=654321\n", stderr="")
-        inp = str(kwargs.get("input") or "")
-        if "username=huggingface-readonly" in inp:
-            payload = {"username": "huggingface-readonly", "password": "hf_distinct_value"}
-        elif "username=github-readonly" in inp:
-            payload = {"username": "github-readonly", "password": "github_pat_distinct_value"}
-        else:
-            payload = {
-                "username": "u",
-                "password": "pw",
-                "string_fields": {"KPH: HF_TOKEN_READONLY": "hf_xyz"},
-            }
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+        # 1. Native association via `sandbox-ctl secret setup` persists 0600 JSON
+        assert sctl.cmd_secret(["setup"]) == 0
+        out = capsys.readouterr().out
+        assert "Associated: id=sandbox-ctl" in out
+        assert cfg_file.is_file()
+        assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
+        saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+        assert len(saved["associations"]) == 1
+        assert saved["associations"][0]["id"] == "sandbox-ctl"
+        assert saved["associations"][0]["hash"] == server.db_hash
 
-    monkeypatch.setenv("KEEPASSXC_BROWSER_SOCKET_PATH", str(sock))
-    monkeypatch.setattr(sctl, "_is_socket", lambda p: p == str(sock))
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert resolver.resolve("kpxc://browser/huggingface.co:HF_TOKEN_READONLY") == "hf_xyz"
-    assert resolver.resolve("kpxc://browser/huggingface.co:totp") == "654321"
-    assert (
-        resolver.resolve("kpxc://mypai/github-readonly@harness.local")
-        == "github_pat_distinct_value"
-    )
-    assert (
-        resolver.resolve("kpxc://mypai/huggingface-readonly@harness.local") == "hf_distinct_value"
-    )
-    assert any(
-        "host=harness.local\n" in i and "username=huggingface-readonly\n" in i for i in seen_inputs
-    )
+        # 2. `secret status` & `secret groups`
+        assert sctl.cmd_secret(["status"]) == 0
+        status_out = capsys.readouterr().out
+        assert "Config: INSTALLED" in status_out
+        assert "Association: VERIFIED (sandbox-ctl)" in status_out
 
-    saved = json.loads(cfg_file.read_text(encoding="utf-8"))
-    caller_paths = {c.get("path") for c in saved["callers"]}
-    assert str(Path(sys.executable).resolve()) in caller_paths
-    assert "/usr/bin/bash" not in caller_paths
-    assert "/usr/bin/git" not in caller_paths
+        assert sctl.cmd_secret(["groups"]) == 0
+        groups_out = capsys.readouterr().out
+        assert "Root" in groups_out and "mypai" in groups_out
 
-    assert sctl.cmd_secret(["install", "--group", "Automation"]) == 0
-    assert sctl.cmd_secret(["status"]) == 0
-    assert "Config: INSTALLED" in capsys.readouterr().out
-    assert sctl.cmd_secret(["uninstall"]) == 0
-    assert not cfg_file.exists()
+        # 3. Single persistent socket reused across multiple resolve() calls + URI cache dedup
+        server.connection_count = 0
+        server.actions.clear()
+        with sctl.SecretResolver() as resolver:
+            assert resolver.resolve("env://UNIT_TEST_SECRET") == "alpha123"
+            assert resolver.resolve("cmd://echo hello-secret") == "hello-secret"
+            assert (
+                resolver.normalize_uri("github.com/KPH: ReadOnly") == "kpxc://github.com:ReadOnly"
+            )
+
+            assert resolver.resolve("kpxc://browser/huggingface.co:HF_TOKEN_READONLY") == "hf_xyz"
+            assert resolver.resolve("kpxc://browser/huggingface.co:username") == "hf_user"
+            assert resolver.resolve("kpxc://browser/huggingface.co:totp") == "654321"
+            assert (
+                resolver.resolve("kpxc://mypai/github-readonly@harness.local")
+                == "github_pat_distinct_value"
+            )
+            assert (
+                resolver.resolve("kpxc://mypai/huggingface-readonly@harness.local")
+                == "hf_distinct_value"
+            )
+
+            # Cached repeat does not trigger another get-logins RPC
+            before_actions = len(server.actions)
+            assert (
+                resolver.resolve("kpxc://mypai/github-readonly@harness.local")
+                == "github_pat_distinct_value"
+            )
+            assert len(server.actions) == before_actions
+
+            # Single persistent socket and single test-associate for all 5 distinct lookups
+            assert server.connection_count == 1
+            action_names = [a[0] for a in server.actions]
+            assert action_names.count("change-public-keys") == 1
+            assert action_names.count("test-associate") == 1
+            assert action_names.count("get-totp") == 1
+
+            # Missing group / entry raises clear RuntimeError
+            with pytest.raises(RuntimeError, match="No matching KeePassXC entry"):
+                resolver.resolve("kpxc://nonexistent/harness.local")
+
+        # 4. Uninstall removes association JSON
+        assert sctl.cmd_secret(["uninstall"]) == 0
+        assert not cfg_file.exists()
 
 
 def test_secret_resolver_locked_keystore_prompts_and_aborts(
     isolated_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Verify locked KeePassXC triggers --unlock retry when interactive and raises KeystoreLockedError if still locked."""
-    sock = isolated_home / "kpxc.sock"
-    sock.touch()
-    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "git-credential-keepassxc"
-    resolver = sctl.SecretResolver(kpxc_socket=str(sock), kpxc_config=str(cfg_file))
+    """Verify locked KeePassXC triggers triggerUnlock retry when interactive and raises KeystoreLockedError if still locked."""
+    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "keepassxc-association.json"
 
-    calls: list[list[str]] = []
+    with MockKeePassXCServer(locked=True) as server:
+        server.pre_associate(cfg_file)
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.delenv("SANDBOX_SECRET_NO_UNLOCK", raising=False)
 
-    def locked_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Database not opened")
+        with sctl.SecretResolver(kpxc_socket=server.socket_path, kpxc_config=str(cfg_file)) as res:
+            with pytest.raises(sctl.KeystoreLockedError, match="locked"):
+                res.resolve("kpxc://browser/huggingface.co:HF_TOKEN_READONLY")
 
-    monkeypatch.setattr(sctl, "_is_socket", lambda p: p == str(sock))
-    monkeypatch.setattr(subprocess, "run", locked_run)
-    monkeypatch.setenv("DISPLAY", ":0")
-    monkeypatch.delenv("SANDBOX_SECRET_NO_UNLOCK", raising=False)
+        assert any(env.get("triggerUnlock") == "true" for _, env, _ in server.actions)
+        assert "Warning: KeePassXC database is locked" in capsys.readouterr().err
 
-    with pytest.raises(sctl.KeystoreLockedError, match="locked"):
-        resolver.resolve("kpxc://browser/huggingface.co:HF_TOKEN_READONLY")
-
-    assert any("--unlock" in c for c in calls)
-    assert "Warning: KeePassXC database is locked" in capsys.readouterr().err
+        # SANDBOX_SECRET_NO_UNLOCK=1 skips triggerUnlock prompt and raises immediately
+        server.actions.clear()
+        monkeypatch.setenv("SANDBOX_SECRET_NO_UNLOCK", "1")
+        with sctl.SecretResolver(kpxc_socket=server.socket_path, kpxc_config=str(cfg_file)) as res:
+            with pytest.raises(sctl.KeystoreLockedError, match="locked"):
+                res.resolve("kpxc://browser/huggingface.co:HF_TOKEN_READONLY")
+        assert all(env.get("triggerUnlock") != "true" for _, env, _ in server.actions)
 
 
 def test_sudo_fail_closed_and_safe_polkit_rule(
@@ -429,7 +838,7 @@ def test_install_uninstall_and_wrapper_dispatch(
 
 
 def test_secret_parse_kpxc_spec_and_store_kpxc(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     assert sctl.SecretResolver.parse_kpxc_spec("kpxc://mypai/mypai@dagu.localhost") == (
         "mypai",
@@ -456,43 +865,36 @@ def test_secret_parse_kpxc_spec_and_store_kpxc(
         "password",
     )
 
-    calls: list[tuple[list[str], list[str], str, str]] = []
-    cfg_file = tmp_path / "git-credential-keepassxc"
+    cfg_file = tmp_path / "keepassxc-association.json"
+    with MockKeePassXCServer() as server:
+        server.pre_associate(cfg_file)
+        with sctl.SecretResolver(
+            kpxc_socket=server.socket_path, kpxc_config=str(cfg_file)
+        ) as resolver:
+            # Create new entry via set-login
+            group, user, host = resolver.store_kpxc("kpxc://mypai/mypai@dagu.localhost", "s3cr3t")
+            assert (group, user, host) == ("mypai", "mypai", "dagu.localhost")
+            assert resolver.resolve("kpxc://mypai/mypai@dagu.localhost") == "s3cr3t"
+            assert len(server.entries) == 1
+            created_uuid = server.entries[0]["uuid"]
 
-    def fake_run_kpxc(
-        self: Any,
-        base_args: list[str],
-        sub_args: list[str],
-        cred_input: str,
-        target: str,
-    ) -> Any:
-        calls.append((base_args, sub_args, cred_input, target))
+            # Update existing entry passes existing uuid in set-login without duplicating
+            group2, user2, host2 = resolver.store_kpxc(
+                "kpxc://mypai/mypai@dagu.localhost", "rot4t3d"
+            )
+            assert (group2, user2, host2) == ("mypai", "mypai", "dagu.localhost")
+            assert len(server.entries) == 1
+            assert server.entries[0]["uuid"] == created_uuid
+            assert resolver.resolve("kpxc://mypai/mypai@dagu.localhost") == "rot4t3d"
+            set_login_payloads = [inner for act, _, inner in server.actions if act == "set-login"]
+            assert len(set_login_payloads) == 2
+            assert "uuid" not in set_login_payloads[0]
+            assert set_login_payloads[1]["uuid"] == created_uuid
+            assert set_login_payloads[1]["group"] == "mypai"
 
-        class _Res:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-
-        return _Res()
-
-    resolver = sctl.SecretResolver(kpxc_socket="/tmp/fake.sock", kpxc_config=str(cfg_file))
-    monkeypatch.setattr(sctl.SecretResolver, "find_socket", lambda self: "/tmp/fake.sock")
-    monkeypatch.setattr(sctl.SecretResolver, "ensure_caller_whitelisted", lambda self, p: None)
-    monkeypatch.setattr(sctl.SecretResolver, "_run_kpxc", fake_run_kpxc)
-
-    group, user, host = resolver.store_kpxc("kpxc://mypai/mypai@dagu.localhost", "s3cr3t")
-    assert (group, user, host) == ("mypai", "mypai", "dagu.localhost")
-    assert len(calls) == 1
-    _, sub_args, cred_input, target = calls[0]
-    assert sub_args == ["store", "--group", "mypai", "--create-in", "mypai"]
-    assert "host=dagu.localhost\n" in cred_input
-    assert "username=mypai\n" in cred_input
-    assert "password=s3cr3t\n" in cred_input
-    assert target == "dagu.localhost"
-
-    # Reject custom :field on store
-    with pytest.raises(RuntimeError, match="custom field"):
-        resolver.store_kpxc("kpxc://mypai/mypai@dagu.localhost:API_KEY", "s3cr3t")
+            # Reject custom :field on store
+            with pytest.raises(RuntimeError, match="custom field"):
+                resolver.store_kpxc("kpxc://mypai/mypai@dagu.localhost:API_KEY", "s3cr3t")
 
 
 def test_host_seeds_preserve_overwrite_and_flags(tmp_path: Path) -> None:
@@ -691,49 +1093,81 @@ def test_secret_resolver_boot_wait_unlock_non_tty(
     isolated_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Bug #4: wait_unlock_s polls socket appearance and retries locked DB even without DISPLAY/TTY."""
-    sock = isolated_home / "delayed-kpxc.sock"
-    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "git-credential-keepassxc"
+    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "keepassxc-association.json"
     monkeypatch.delenv("DISPLAY", raising=False)
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.delenv("SANDBOX_SECRET_NO_UNLOCK", raising=False)
 
-    sock_checks = {"n": 0}
+    entries = [
+        {
+            "uuid": "u-demo",
+            "url": "https://demo.localhost",
+            "login": "mypai",
+            "password": "unlocked_ok",
+            "group": "Root/mypai",
+            "stringFields": [],
+        }
+    ]
+    with MockKeePassXCServer(entries=entries, locked=True, unlock_after_locked_calls=2) as server:
+        server.pre_associate(cfg_file)
+        real_is_socket = sctl._is_socket
+        sock_checks = {"n": 0}
 
-    def fake_is_socket(path: str) -> bool:
-        if path != str(sock):
-            return False
-        sock_checks["n"] += 1
-        return sock_checks["n"] >= 2
+        def delayed_is_socket(path: str) -> bool:
+            if path != server.socket_path:
+                return False
+            sock_checks["n"] += 1
+            if sock_checks["n"] < 2:
+                return False
+            return real_is_socket(path)
 
-    run_calls = {"n": 0}
+        monkeypatch.setattr(sctl, "_is_socket", delayed_is_socket)
+        monkeypatch.setattr(sctl.time, "sleep", lambda _s: None)
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        run_calls["n"] += 1
-        if run_calls["n"] <= 2:
-            return subprocess.CompletedProcess(
-                cmd,
-                1,
-                stdout="",
-                stderr="ERRO Request get-database-groups failed, Datenbank nicht geöffnet (code: DatabaseNotOpened)",
-            )
-        return subprocess.CompletedProcess(
-            cmd, 0, stdout=json.dumps({"password": "unlocked_ok"}), stderr=""
+        with sctl.SecretResolver(
+            kpxc_socket=server.socket_path,
+            kpxc_config=str(cfg_file),
+            wait_unlock_s=5.0,
+            poll_interval_s=0.05,
+        ) as resolver:
+            res = resolver.resolve_map({"TOKEN": "kpxc://mypai/mypai@demo.localhost"})
+
+        assert res == {"TOKEN": "unlocked_ok"}
+        assert sock_checks["n"] >= 2
+        assert server.locked_calls == 3
+        assert any(env.get("triggerUnlock") == "true" for _, env, _ in server.actions)
+
+
+def test_secret_resolver_multi_db_association(isolated_home: Path) -> None:
+    """Verify multi-DB keepassxc-association.json falls through errorCode 8 to matching DB."""
+    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "keepassxc-association.json"
+    entries = [
+        {
+            "uuid": "u-multi",
+            "url": "https://service.localhost",
+            "login": "mypai",
+            "password": "multi_db_secret",
+            "group": "Root/mypai",
+            "stringFields": [],
+        }
+    ]
+    with MockKeePassXCServer(entries=entries, db_hash="dbhash-second") as server:
+        # Save an unrelated DB association first, then the matching DB association
+        other_key = base64.b64encode(bytes(PrivateKey.generate().public_key)).decode("ascii")
+        sctl.KeePassXCClient.save_association(
+            cfg_file, {"id": "other-db", "key": other_key, "hash": "dbhash-first"}
         )
+        server.pre_associate(cfg_file, assoc_id="mypai-db")
 
-    monkeypatch.setattr(sctl, "_is_socket", fake_is_socket)
-    monkeypatch.setattr(sctl.subprocess, "run", fake_run)
-    monkeypatch.setattr(sctl.time, "sleep", lambda _s: None)
-
-    resolver = sctl.SecretResolver(
-        kpxc_socket=str(sock),
-        kpxc_config=str(cfg_file),
-        wait_unlock_s=5.0,
-        poll_interval_s=0.05,
-    )
-    res = resolver.resolve_map({"TOKEN": "kpxc://mypai/mypai@demo.localhost"})
-    assert res == {"TOKEN": "unlocked_ok"}
-    assert sock_checks["n"] >= 2
-    assert run_calls["n"] == 3
+        with sctl.SecretResolver(
+            kpxc_socket=server.socket_path, kpxc_config=str(cfg_file)
+        ) as resolver:
+            assert resolver.resolve("kpxc://mypai/mypai@service.localhost") == "multi_db_secret"
+            assert server.connection_count == 1
+            test_assoc_ids = [
+                inner["id"] for act, _, inner in server.actions if act == "test-associate"
+            ]
+            assert test_assoc_ids == ["other-db", "mypai-db"]
 
 
 def test_v2_strict_validation_and_scoped_helpers(isolated_home: Path) -> None:

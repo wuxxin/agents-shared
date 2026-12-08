@@ -379,11 +379,13 @@ Setting `schema_version: 2` in `<app_name>.yml` enables multi-unit declarative s
 
 - **`env_files`:** Accepts a list of host paths (with optional leading `-` or `{path, optional: true}` dicts) merged additively across `general`, `services`, `helpers`, and `profiles`.
 - **`capabilities.network` & optional `mounts.extra`:** `capabilities.network` defaults to `true`; setting `false` isolates networking (`PrivateNetwork=yes` / `--unshare-net`). `mounts.extra` accepts `{src, dst, ro, create, optional}` maps where `optional: true` skips missing host paths and `create` controls whether missing host directories are auto-created.
-- **CLI & secret runtime behavior (`--pipe`/`--pty`, `--wait-unlock`, non-cmdline secrets):**
+- **CLI & secret runtime behavior (`--pipe`/`--pty`, `--wait-unlock`, RAM-only tmpfs reuse, explicit unit names):**
 
   - `run`, `hotrun`, `shell`, `hotshell`, and `guishell` auto-select `systemd-run --pty` when stdin and stdout are both TTYs and `--pipe` otherwise, with explicit `--pipe` / `--pty` overrides.
+  - Service control commands (`start`, `stop`, `restart`, `status`, `enable`, `disable`) pass explicit systemd unit names ending in `.target`, `.service`, `.timer`, `.slice`, or `.socket` directly to `systemctl --user` without appending `.service` (e.g. `sandbox-ctl restart mypai.target`).
   - `secrets_wait_unlock` (default `120` s) and `secret-run` / `secret-export --wait-unlock <sec>` poll the KeePassXC BrowserServer socket until unlocked.
   - Transient `systemd-run` commands pass secrets via valueless `--setenv=KEY` and the child process environment (never on the command line), while persistent units receive RAM-only `0600` `EnvironmentFile=%t/sandbox-ctl/<unit>.env`.
+  - `sandbox-ctl secret-export` reuses an existing `0600` RAM-only `%t/sandbox-ctl/<unit>.env` file when its keys match (avoiding redundant KeePassXC lookups on service restarts); pass `--refresh` to force re-resolution, or `--all [--refresh]` on v2 manifests to resolve and export every enabled helper and service in one deduplicated session.
 
 ---
 
@@ -483,27 +485,37 @@ Sourcing this file automatically loads and exports variables into the sandbox en
 
 ## KeePassXC Secret Retrieval & Socket Integration
 
-`sandbox-ctl` integrates with KeePassXC using native messaging browser protocol sockets rather than DBus Secret Service (`org.freedesktop.secrets`), avoiding keyring daemon conflicts and unencrypted IPC.
+`sandbox-ctl` speaks the encrypted **KeePassXC Browser Integration protocol natively in Python via `PyNaCl` (`nacl.public`)** over KeePassXC's `BrowserServer` UNIX domain socket — no `git-credential-keepassxc` binary, no external helper wrapper, and no DBus Secret Service (`org.freedesktop.secrets`) daemon conflicts.
+
+- **Association state**: Stored as `0600` JSON at `~/.config/sandbox-ctl/keepassxc-association.json` (supports multiple paired databases in one file; override path via `KPXC_CONFIG`).
+- **Connection reuse & deduplication**: A single `SecretResolver` session opens one Curve25519-encrypted socket, verifies the database association once (`test-associate`), reuses that connection across every `resolve()` call, and caches resolved URIs in memory.
+- **Locked database handling**: When KeePassXC returns `errorCode: "1"` (database locked/not opened), `sandbox-ctl` sends `triggerUnlock: "true"` when interactive (unless `SANDBOX_SECRET_NO_UNLOCK=1`) or polls with `--wait-unlock <sec>` until the database unlocks.
 
 ### 1. Socket Forwarding (`DISABLE_KEEPASSXC_BROWSER_SOCKET`)
+
 - **Forwarded Endpoint**: Only the encrypted Native Messaging BrowserServer UNIX domain socket (`${XDG_RUNTIME_DIR}/app/org.keepassxc.KeePassXC/org.keepassxc.KeePassXC.BrowserServer` or `${XDG_RUNTIME_DIR}/org.keepassxc.KeePassXC.BrowserServer`) is forwarded into the sandbox.
 - **Excluded Endpoints**: Generic `/tmp/keepassxc-*.socket` and lock files are never mounted, preventing sandbox processes from issuing unauthenticated CLI commands or database lock/unlock actions.
 - **Activation**:
+
   - `hotshell` automatically overrides `DISABLE_KEEPASSXC_BROWSER_SOCKET="false"`.
   - In standard execution modes, enable by setting `DISABLE_KEEPASSXC_BROWSER_SOCKET="false"` in `~/.config/systemd/user/<app_name>.env`.
   - When mounted, `sandbox-ctl` automatically exports `KEEPASSXC_BROWSER_SOCKET_PATH` inside the container.
 
 ### 2. Native Secret Management (`sandbox-ctl secret`)
-`sandbox-ctl secret` manages KeePassXC pairing, lookups, and storing entries directly over the host KeePassXC browser socket (replacing the retired standalone `kpxc-secret` helper):
+
+`sandbox-ctl secret` manages KeePassXC association, lookups, and storing entries directly over the host KeePassXC BrowserServer socket (requires `python-pynacl` / `PyNaCl`, no `git-credential-keepassxc` needed):
 
 ```bash
-# Pair dedicated sandbox-ctl KeePassXC config
-sandbox-ctl secret install --group mypai
+# Associate sandbox-ctl with KeePassXC (saves 0600 ~/.config/sandbox-ctl/keepassxc-association.json)
+sandbox-ctl secret setup
 
-# Add/update an entry (with random secret generation)
+# Check socket connectivity and live association status
+sandbox-ctl secret status
+
+# Add/update an entry via native set-login (with optional random secret generation)
 sandbox-ctl secret add "kpxc://mypai/mypai@dagu.localhost" --generate
 
-# Get entry password or custom KPH: attribute
+# Get entry password, username, TOTP, or custom KPH: attribute
 sandbox-ctl secret get "kpxc://mypai/mypai@dagu.localhost"
 sandbox-ctl secret get "kpxc://browser/important/github.com:test"
 
@@ -511,31 +523,45 @@ sandbox-ctl secret get "kpxc://browser/important/github.com:test"
 sandbox-ctl secret groups
 eval "$(sandbox-ctl secret export TOKEN="kpxc://mypai/mypai@dagu.localhost")"
 sandbox-ctl secret run --secret TOKEN="kpxc://mypai/mypai@dagu.localhost" -- env
+
+# Pre-populate or refresh RAM-only 0600 %t/sandbox-ctl/<unit>.env files for a v2 manifest
+sandbox-ctl secret-export mypai --all
+sandbox-ctl secret-export mypai --all --refresh
 ```
 
 #### URI Scheme Specification: `kpxc://[<group>/][<user>@]<target>[:<field>]`
+
 - **Target**: URL, host, or entry title (e.g. `github.com`, `mypai@dagu.localhost`, `https://api.openai.com`).
-- **Hierarchical Groups**: Supports nested paths (e.g. `kpxc://browser/important/github.com:test`). The parser automatically resolves the leaf group (`important`) and target identifier (`github.com`).
+- **Hierarchical Groups**: Supports nested paths (e.g. `kpxc://browser/important/github.com:test`). The parser extracts the leaf group (`important`) and matches case-insensitively against KeePassXC's entry group (exact or trailing `/<group>` suffix).
 - **Fields**:
+
   - `password` (default if omitted)
-  - `username`
+  - `username` (alias `login`)
   - `url`
-  - `totp` (calculates and returns current TOTP 6-digit token)
-  - Custom attributes (e.g. `:test` or `:KPH: test`)
+  - `totp` (queries `get-totp` by entry UUID and returns current TOTP code)
+  - Custom attributes from `stringFields` (e.g. `:test` or `:KPH: test`)
 
 ### 3. KeePassXC Security Policy & Custom Attributes (`KPH: `)
+
 KeePassXC's browser integration enforces security restrictions to prevent malicious clients or browser extensions from exfiltrating arbitrary entry metadata:
 
 1. **Browser Integration Setting**:
+
    - In KeePassXC, open **Tools** → **Settings** → **Browser Integration** → **Advanced**.
    - Ensure **Return advanced string fields which start with "KPH: "** is enabled.
+
 2. **Attribute Naming Convention**:
+
    - Custom string attributes inside an entry's **Advanced** tab must be prefixed with `KPH: `, for example:
+
      - Field Name: `KPH: test` (or `KPH: api_key`)
      - Field Value: `<secret-value>`
+
    - Attributes without `KPH: ` are withheld by KeePassXC and will return `Field not found`.
    - `sandbox-ctl secret` normalizes field lookups so both `:test` and `:KPH: test` successfully match `KPH: test`.
+
 3. **Desktop Notifications**:
+
    - KeePassXC emits a desktop notification (or authorization dialog if configured) whenever an external client queries credentials via the socket.
 
 
