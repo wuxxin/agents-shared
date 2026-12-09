@@ -15,8 +15,8 @@ Responsibilities (and deliberately nothing else):
 - reads `-config.json` (written at install time) for argv, env and cwd,
 - supervises the engine: start, readiness, idle RAM cache clear (flushing
   parked conversations to Strata's persistent SSD spill tier), SIGUSR1
-  pre-suspend reclaim (SIGUSR2 from the sleep hook is accepted and ignored),
-  and teardown.
+  pre-suspend flush and unload (SIGUSR2 from the sleep hook is accepted and
+  ignored), and teardown.
 
 What it does NOT do, by design:
 
@@ -169,13 +169,32 @@ strata_server.ConvCacheLog.poll = _hooked_conv_poll
 # Hook Service initialization to capture active service instance and start idle RAM-cache-clear timer
 
 _clear_lock = threading.Lock()
+_reclaim_lock = threading.Lock()
+
+
+def _reclaim_marker_path() -> str:
+    """Return the runtime barrier path shared between the launcher and the sleep hook."""
+    return os.path.join(
+        os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}",
+        "strata-reclaimed",
+    )
+
+
+def _write_reclaim_marker() -> None:
+    """Write the pre-sleep reclaim barrier file so systemd-sleep can proceed."""
+    marker = _reclaim_marker_path()
+    try:
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write("ok\n")
+    except OSError as e:
+        sys.stderr.write(f"[strata-launcher] SIGUSR1: failed to write {marker}: {e}\n")
 
 
 def _clear_ram_cache(reason: str) -> bool:
     """Flush parked RAM conversations to Strata's persistent SSD spill tier and trim host heap.
 
-    Leaves the model weights warm in VRAM. Safe to call from both SIGUSR1 (pre-suspend)
-    and the idle cache-clear timer.
+    Leaves the model weights warm in VRAM when called from the idle timer; SIGUSR1
+    follows this with `svc.unload_waiting(...)` before S3 sleep.
     """
     svc = getattr(strata_server, "_active_svc", None)
     if not svc or not svc.loaded():
@@ -191,6 +210,9 @@ def _clear_ram_cache(reason: str) -> bool:
             engine.proc.stdin.flush()
             try:
                 resp = engine.lines.get(timeout=30.0)
+                if resp is None:
+                    sys.stderr.write(f"[strata-launcher] {reason}: engine closed before answering CLEAR_CACHE\n")
+                    return False
                 sys.stderr.write(f"[strata-launcher] {reason}: CLEAR_CACHE response: {resp.strip()!r}\n")
                 return True
             except Exception as e:
@@ -251,19 +273,66 @@ def _hooked_svc_init(self, *a, **kw):
 strata_server.Service.__init__ = _hooked_svc_init
 
 
-# Signal handler for pre-suspend RAM cache flush & reclaim (SIGUSR1). The legacy /slots
+# Signal handler for pre-suspend RAM cache flush & model unload (SIGUSR1). The legacy /slots
 # save/restore path (slot_save_path + SIGUSR2 restore) is removed: persistent SSD spill
 # (--conversation-spill-persist) is managed natively by Strata's LRU (--conversation-spill-mib),
 # survives reboots, and the next start adopts it; no external NVMe janitor runs.
-def _handle_sigusr1(signum, frame):
-    svc = getattr(strata_server, "_active_svc", None)
-    if svc and svc.loaded():
-        _clear_ram_cache("SIGUSR1")
+def _reclaim_for_sleep() -> None:
+    """Flush parked RAM caches to NVMe spill and unload engine/vision before S3 sleep."""
+    with _reclaim_lock:
         try:
-            with open("/tmp/strata-reclaimed", "w") as f:
-                f.write("ok\n")
-        except OSError:
-            pass
+            svc = getattr(strata_server, "_active_svc", None)
+            if not svc:
+                sys.stderr.write("[strata-launcher] SIGUSR1: service not initialized; skipping unload\n")
+                return
+            if not svc.loaded():
+                sys.stderr.write("[strata-launcher] SIGUSR1: model already unloaded\n")
+                return
+
+            # Wait briefly for an active/queued turn to finish while holding svc.fifo
+            # so CLEAR_CACHE cannot interleave with an in-flight single-slot turn.
+            idle_deadline = time.monotonic() + 8.0
+            cleared = False
+            while svc.loaded():
+                if svc.fifo.acquire(blocking=False):
+                    try:
+                        with svc.status_lock:
+                            busy = bool(svc.status.get("busy") or svc.status.get("queued"))
+                        if not busy:
+                            cleared = _clear_ram_cache("SIGUSR1")
+                            break
+                    finally:
+                        svc.fifo.release()
+                if time.monotonic() >= idle_deadline:
+                    break
+                time.sleep(0.25)
+
+            if not svc.loaded():
+                sys.stderr.write("[strata-launcher] SIGUSR1: model unloaded before reclaim\n")
+                return
+
+            if not cleared:
+                sys.stderr.write("[strata-launcher] SIGUSR1: RAM cache flush skipped or failed before unload\n")
+
+            status = svc.unload_waiting(5.0)
+            if status == "unloaded":
+                sys.stderr.write("[strata-launcher] SIGUSR1: unloaded engine + vision (VRAM and pinned RAM released)\n")
+            elif status == "not loaded":
+                sys.stderr.write("[strata-launcher] SIGUSR1: engine already unloaded\n")
+            elif status == "busy":
+                sys.stderr.write("[strata-launcher] SIGUSR1: engine busy, could not unload before sleep\n")
+            else:
+                sys.stderr.write(f"[strata-launcher] SIGUSR1: unload returned {status!r}\n")
+        except Exception as e:
+            sys.stderr.write(f"[strata-launcher] SIGUSR1: pre-sleep reclaim error: {e}\n")
+        finally:
+            _write_reclaim_marker()
+
+
+def _handle_sigusr1(signum, frame):
+    # Dispatch off the signal handler (main thread) so lock acquisition and blocking I/O
+    # during CLEAR_CACHE / Service.unload_waiting cannot self-deadlock or stall signals.
+    threading.Thread(target=_reclaim_for_sleep, daemon=True, name="strata-sigusr1").start()
 
 
 def _handle_sigusr2(signum, frame):

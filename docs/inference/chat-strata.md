@@ -73,7 +73,7 @@ Run validation tests (or benchmark):
 
 ### System Sleep & S3 Suspend Hook
 
-Manage the host system-sleep hook that prevents S3 deep suspend allocation deadlocks by flushing parked RAM conversations into the persistent SSD spill tier (`CLEAR_CACHE` via `SIGUSR1`) and reclaiming conversation-cache memory before suspend:
+Manage the host system-sleep hook that prevents S3 deep suspend allocation deadlocks by flushing parked RAM conversations into the persistent SSD spill tier (`CLEAR_CACHE` via `SIGUSR1`) and unloading the engine and vision processes before suspend:
 ```bash
 # Check status of the system-sleep hook
 ./local-chat-strata.sh system-suspend-hook status
@@ -254,13 +254,11 @@ In multi-agent workloads (LifeOS, OMP, Claude Code), subagents and tool calls (`
 AMD RDNA3 discrete GPUs (`amdgpu` driver) must evict all 24.0 GiB of VRAM into host system RAM during S3 deep sleep (`PM: suspend entry (deep)`). When Strata holds up to 16 GiB of conversation cache in RAM alongside the ~73.7 GiB pinned model floor, host RAM can be exhausted, deadlocking the kernel page allocator.
 
 - **Pre-Suspend (`SIGUSR1`, from `/usr/lib/systemd/system-sleep/local-chat-strata.sh`):**
-  1. The hook sends `SIGUSR1` to the launcher and waits up to 3 s for the `/tmp/strata-reclaimed` barrier.
-  2. The launcher writes `CLEAR_CACHE` to the engine stdin (`strata-clear-cache.patch`, spill-then-clear): evict parked RAM conversations through `evict_sink` into the persistent SSD tier, wait for the background spill writer, reclaim spilled segments, shrink idle pools, trim the host heap; answers `CLEARED <n>`.
-  3. Reclaims **~8–16 GiB** of host RAM while leaving the 24.0 GiB model weights resident in VRAM and the ~46.8 GiB expert arena in host RAM (parked conversations are not lost — they persist on NVMe).
-  4. ZFS ARC shrinks under memory pressure; available host RAM reaches **~34–42 GiB**, allowing the 24.0 GiB VRAM to evict cleanly with safe headroom.
+  1. The hook resolves the running launcher PID and its UID, sends `SIGUSR1` to that PID, and waits up to 30 s for `/run/user/<uid>/strata-reclaimed`.
+  2. When loaded, the launcher flushes parked RAM conversations via `CLEAR_CACHE` (`strata-clear-cache.patch`) into the persistent SSD spill tier (`--conversation-spill-persist`), then unloads the engine (`strata-host`) and vision encoder (`strata-vision-hip`) via `Service.unload_waiting()`, releasing both the 24.0 GiB VRAM and ~73.7 GiB pinned host RAM while keeping the HTTP server alive.
+  3. Whether loaded or already unloaded, the launcher writes `/run/user/<uid>/strata-reclaimed` once flush+unload finishes so sleep proceeds immediately without waiting the full 30 s.
 - **Post-Suspend Wake (`SIGUSR2`):**
-  1. AMDGPU restores the 24.0 GiB VRAM in ~2 seconds; weights stay warm because `LCHAT_STRATA_IDLE_UNLOAD=0`.
-  2. The engine adopts the persisted spill tier on its next start/restart; no manual session save/restore round-trip is needed.
+  1. `SIGUSR2` is accepted as an explicit no-op; the HTTP server remains up and transparently reloads the engine + vision encoder on the next request, adopting the persisted NVMe spill tier.
 
 ### 3. Dedicated ZFS Storage Dataset (`rpool/data/user-cache`)
 Configured on the host Samsung 980 PRO NVMe mirror:

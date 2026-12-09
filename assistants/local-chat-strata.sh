@@ -1145,14 +1145,19 @@ case "$1/$2" in
 pre/*)
     # Safety fallback: unfreeze user.slice if frozen by cgroup freezer
     echo 0 > /sys/fs/cgroup/user.slice/cgroup.freeze 2>/dev/null || true
-    rm -f /tmp/strata-reclaimed
-    pkill -USR1 -f local-chat-strata-launcher.py || true
-    # Wait up to 3 seconds for memory reclamation barrier to complete
-    for i in $(seq 1 30); do
-        [ -f /tmp/strata-reclaimed ] && break
+    pid=$(pgrep -f local-chat-strata-launcher.py | head -n 1)
+    [ -n "$pid" ] || exit 0
+    uid=$(ps -o uid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [ -n "$uid" ] || exit 0
+    marker="/run/user/${uid}/strata-reclaimed"
+    rm -f "$marker"
+    kill -USR1 "$pid" 2>/dev/null || true
+    # Wait up to 30 seconds for flush + unload barrier to complete
+    for i in $(seq 1 300); do
+        [ -f "$marker" ] && break
         sleep 0.1
     done
-    rm -f /tmp/strata-reclaimed
+    rm -f "$marker"
     ;;
 post/*)
     pkill -USR2 -f local-chat-strata-launcher.py || true
