@@ -7,6 +7,11 @@ Per-model detail (architecture, quant files, chat template, thinking mode, specu
 benchmarks) lives in [`model-research-chat.md`](model-research-chat.md); this section holds the
 baselines, the category indexes, the speed estimates and the cross-comparison tables.
 
+Chat Templates:
+
+- https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates
+- https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates
+
 ### Category rules and thresholds
 
 | Category | Total params | Active params | VRAM floor | Baseline reference |
