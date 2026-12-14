@@ -1520,3 +1520,75 @@ def test_explicit_target_unit_and_secret_export_reuse(
     # --refresh forces re-resolution from KeePassXC
     assert sctl.cmd_secret_export(["demo", "--service", "s1", "--refresh"]) == 0
     assert len(lookups) == 2
+
+
+def test_resolve_target_cwd_symlinked_rw_mount(isolated_home: Path, tmp_path: Path) -> None:
+    """Symlinked RW extra mount (e.g. ~/public -> /data/public) maps resolved CWD into sandbox RW dst."""
+    real_data = tmp_path / "data"
+    real_public = real_data / "public"
+    real_music = real_public / "music"
+    real_music.mkdir(parents=True)
+
+    symlink_public = isolated_home / "public"
+    symlink_public.symlink_to(real_public)
+
+    cfg = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "mypai",
+            "general": {
+                "mounts": {
+                    "extra": [
+                        f"{real_data}:data_ro:ro",
+                        "~/public:public",
+                    ]
+                }
+            },
+        },
+        "mypai",
+    )
+    prof = sctl.build_effective_profile(cfg)
+
+    # Physical path returned by os.getcwd() after `cd ~/public/music` maps to RW ~/public/music
+    assert (
+        sctl.resolve_target_cwd(prof, cfg.private_basepath, host_cwd=str(real_music))
+        == f"{isolated_home}/public/music"
+    )
+    # Exact mount root also maps cleanly
+    assert (
+        sctl.resolve_target_cwd(prof, cfg.private_basepath, host_cwd=str(real_public))
+        == f"{isolated_home}/public"
+    )
+    # Logical symlink path maps to the same RW destination
+    assert (
+        sctl.resolve_target_cwd(prof, cfg.private_basepath, host_cwd=str(symlink_public / "music"))
+        == f"{isolated_home}/public/music"
+    )
+    # Sibling directory outside ~/public still maps to the broader RO parent mount
+    other_dir = real_data / "other"
+    other_dir.mkdir()
+    assert (
+        sctl.resolve_target_cwd(prof, cfg.private_basepath, host_cwd=str(other_dir))
+        == f"{isolated_home}/data_ro/other"
+    )
+    # When two mounts point to the same physical target (one RO, one RW), RW wins
+    cfg_tie = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "mypai",
+            "general": {
+                "mounts": {
+                    "extra": [
+                        f"{real_public}:public_ro:ro",
+                        "~/public:public",
+                    ]
+                }
+            },
+        },
+        "mypai",
+    )
+    prof_tie = sctl.build_effective_profile(cfg_tie)
+    assert (
+        sctl.resolve_target_cwd(prof_tie, cfg_tie.private_basepath, host_cwd=str(real_music))
+        == f"{isolated_home}/public/music"
+    )

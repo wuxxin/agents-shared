@@ -2653,38 +2653,60 @@ def build_bwrap_args(
     return args
 
 
+def _map_under(cwd: str, real_cwd: str, src: str, dst: str) -> tuple[int, str] | None:
+    """Return (match_len, mapped_dst) if cwd (or its realpath) is under src (or its realpath)."""
+    if is_under(cwd, src):
+        rel = os.path.relpath(cwd, src)
+        mapped = dst if rel == "." else f"{dst}/{rel}"
+        return (len(src.rstrip("/")), mapped)
+    real_src = os.path.realpath(src)
+    if is_under(real_cwd, real_src):
+        rel = os.path.relpath(real_cwd, real_src)
+        mapped = dst if rel == "." else f"{dst}/{rel}"
+        return (len(real_src.rstrip("/")), mapped)
+    return None
+
+
 def resolve_target_cwd(
     profile: EffectiveProfile, private_basepath: str, host_cwd: str | None = None
 ) -> str:
     """Map host CWD to the corresponding path inside the sandbox."""
     cwd = host_cwd or os.getcwd()
+    real_cwd = os.path.realpath(cwd)
     home = host_home()
 
-    if is_under(cwd, profile.persistent_home):
-        rel = os.path.relpath(cwd, profile.persistent_home)
-        return home if rel == "." else f"{home}/{rel}"
-    if is_under(cwd, profile.work_dir):
-        rel = os.path.relpath(cwd, profile.work_dir)
-        return profile.work_dir if rel == "." else f"{profile.work_dir}/{rel}"
+    hit = _map_under(cwd, real_cwd, profile.persistent_home, home)
+    if hit is not None:
+        return hit[1]
+    hit = _map_under(cwd, real_cwd, profile.work_dir, profile.work_dir)
+    if hit is not None:
+        return hit[1]
+
+    # Extra mounts: pick the most specific match (longest source prefix; prefer RW over RO on ties).
+    best_extra: tuple[int, int, str] | None = None
     for item in profile.mounts.extra:
         spec = parse_extra_mount(item, profile.env)
-        if is_under(cwd, spec.src):
-            rel = os.path.relpath(cwd, spec.src)
-            return spec.dst if rel == "." else f"{spec.dst}/{rel}"
+        hit = _map_under(cwd, real_cwd, spec.src, spec.dst)
+        if hit is not None:
+            cand = (hit[0], 0 if spec.ro else 1, hit[1])
+            if best_extra is None or cand[:2] > best_extra[:2]:
+                best_extra = cand
+    if best_extra is not None:
+        return best_extra[2]
+
     for m in profile.mounts.sandbox:
         if "/" in m:
             sb_name, subpath = m.split("/", 1)
             src = f"{home}/.local/sandbox/{sb_name}/{subpath}"
-            if is_under(cwd, src):
-                rel = os.path.relpath(cwd, src)
-                return f"{home}/{subpath}" if rel == "." else f"{home}/{subpath}/{rel}"
+            hit = _map_under(cwd, real_cwd, src, f"{home}/{subpath}")
+            if hit is not None:
+                return hit[1]
     for m in profile.mounts.private:
         mp = _resolve_private_mount(m, private_basepath)
-        if is_under(cwd, mp):
-            rel = os.path.relpath(cwd, mp)
-            return mp if rel == "." else f"{mp}/{rel}"
+        hit = _map_under(cwd, real_cwd, mp, mp)
+        if hit is not None:
+            return hit[1]
     real_home = os.path.realpath(home)
-    real_cwd = os.path.realpath(cwd)
     if is_under(real_cwd, real_home):
         rel = os.path.relpath(real_cwd, real_home)
         mapped = home if rel == "." else f"{home}/{rel}"
