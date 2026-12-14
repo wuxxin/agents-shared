@@ -419,7 +419,7 @@ def test_merge_env_deletion_and_override() -> None:
 def test_yaml_parse_and_profile_inheritance(isolated_home: Path) -> None:
     """Verify general -> binary/service inheritance, extendable mounts, and env deletion."""
     raw = {
-        "schema_version": 1,
+        "schema_version": 2,
         "name": "mypai",
         "engine": "bwrap",
         "private_basepath": "~/agent-private",
@@ -431,26 +431,31 @@ def test_yaml_parse_and_profile_inheritance(isolated_home: Path) -> None:
                 "GH_TOKEN": "kpxc://browser/important/github.com:GH_PUBLIC_READONLY",
                 "HF_TOKEN": "kpxc://browser/huggingface.co:HF_TOKEN_READONLY",
             },
+            "helpers": ["mypai-helper"],
         },
-        "service": {
-            "enabled": True,
-            "cmd": "/usr/bin/bun",
-            "args": ["run", "pulse.ts"],
-            "mounts": {"extra": ["/data/logs:logs:ro"]},
-            "env": {"DROP_ME": None, "SVC_ONLY": "1"},
-            "secrets": {"HF_TOKEN": None},
+        "services": {
+            "mypai-pulse": {
+                "enabled": True,
+                "cmd": "/usr/bin/bun",
+                "args": ["run", "pulse.ts"],
+                "mounts": {"extra": ["/data/logs:logs:ro"]},
+                "env": {"DROP_ME": None, "SVC_ONLY": "1"},
+                "secrets": {"HF_TOKEN": None},
+            }
         },
-        "isolated_helper": {
-            "enabled": True,
-            "cmd": "/usr/bin/python3",
-            "args": ["helper.py"],
-            "expose_sockets": [
-                {
-                    "src": "$XDG_RUNTIME_DIR/mypai-helper/helper.sock",
-                    "dst": "$XDG_RUNTIME_DIR/mypai-helper/helper.sock",
-                    "ro": False,
-                }
-            ],
+        "helpers": {
+            "mypai-helper": {
+                "enabled": True,
+                "cmd": "/usr/bin/python3",
+                "args": ["helper.py"],
+                "expose_sockets": [
+                    {
+                        "src": "$XDG_RUNTIME_DIR/mypai-helper/helper.sock",
+                        "dst": "$XDG_RUNTIME_DIR/mypai-helper/helper.sock",
+                        "ro": False,
+                    }
+                ],
+            }
         },
         "profiles": {
             "antigravity-gui": {
@@ -487,7 +492,7 @@ def test_yaml_parse_and_profile_inheritance(isolated_home: Path) -> None:
     assert len(prof_bin.expose_sockets) == 1
 
     # Service profile deletes DROP_ME and HF_TOKEN
-    prof_svc = sctl.build_effective_profile(cfg, for_service=True)
+    prof_svc = sctl.build_effective_profile(cfg, service_name="mypai-pulse")
     assert "DROP_ME" not in prof_svc.env
     assert prof_svc.env["KEEP"] == "yes"
     assert prof_svc.env["SVC_ONLY"] == "1"
@@ -545,26 +550,28 @@ def test_bwrap_and_systemd_builders(isolated_home: Path) -> None:
 
 
 def test_units_and_desktops_generation(isolated_home: Path) -> None:
-    """Verify systemd service, isolated_helper auto-start wiring, and multi-GUI .desktop files."""
+    """Verify systemd service, secrets RemainAfterExit, restart backoff, helper wiring, and multi-GUI .desktop files."""
     raw = {
+        "schema_version": 2,
         "name": "mypai",
         "general": {
             "secrets": {"GH_TOKEN": "kpxc://browser/important/github.com:GH_PUBLIC_READONLY"}
         },
-        "service": {
-            "enabled": True,
-            "cmd": "/usr/bin/bun",
-            "args": ["run", "pulse.ts"],
-            "sidecars": [
-                {
-                    "name": "side",
-                    "cmd": "/usr/bin/sleep",
-                    "args": ["5"],
-                    "env": {"GH_TOKEN": None, "X": "1"},
-                }
-            ],
+        "services": {
+            "mypai-pulse": {
+                "enabled": True,
+                "cmd": "/usr/bin/bun",
+                "args": ["run", "pulse.ts"],
+                "helpers": ["mypai-helper"],
+            }
         },
-        "isolated_helper": {"enabled": True, "cmd": "/usr/bin/python3", "args": ["helper.py"]},
+        "helpers": {
+            "mypai-helper": {
+                "enabled": True,
+                "cmd": "/usr/bin/python3",
+                "args": ["helper.py"],
+            }
+        },
         "desktop": [
             {
                 "id": "mypai-antigravity",
@@ -582,26 +589,31 @@ def test_units_and_desktops_generation(isolated_home: Path) -> None:
     cfg = sctl.parse_yaml_config(raw, "mypai")
     sctl.write_units_and_desktops(cfg)
 
-    svc_text = (isolated_home / ".config" / "systemd" / "user" / "mypai.service").read_text(
+    svc_text = (isolated_home / ".config" / "systemd" / "user" / "mypai-pulse.service").read_text(
         encoding="utf-8"
     )
-    sec_text = (isolated_home / ".config" / "systemd" / "user" / "mypai-secrets.service").read_text(
-        encoding="utf-8"
-    )
+    sec_text = (
+        isolated_home / ".config" / "systemd" / "user" / "mypai-pulse-secrets.service"
+    ).read_text(encoding="utf-8")
     hlp_text = (isolated_home / ".config" / "systemd" / "user" / "mypai-helper.service").read_text(
         encoding="utf-8"
     )
     assert "Wants=mypai-helper.service" in svc_text
     assert "After=mypai-helper.service" in svc_text
-    assert "Requires=mypai-secrets.service" in svc_text
-    assert "After=mypai-secrets.service" in svc_text
-    assert "EnvironmentFile=%t/sandbox-ctl/mypai.env" in svc_text
+    assert "Requires=mypai-pulse-secrets.service" in svc_text
+    assert "After=mypai-pulse-secrets.service" in svc_text
+    assert "EnvironmentFile=%t/sandbox-ctl/mypai-pulse.env" in svc_text
+    assert "StartLimitIntervalSec=600" in svc_text
+    assert "StartLimitBurst=10" in svc_text
+    assert "RestartMaxDelaySec=120" in svc_text
+    assert "RestartSteps=5" in svc_text
     assert "Type=oneshot" in sec_text
-    assert "secret-export mypai" in sec_text
+    assert "RemainAfterExit=yes" in sec_text
+    assert "secret-export mypai --service mypai-pulse" in sec_text
     assert "s3cr3t" not in svc_text
-    assert "-u GH_TOKEN" in svc_text
-    assert "PartOf=mypai.service" in hlp_text
-    assert "Before=mypai.service" in hlp_text
+    assert "StartLimitIntervalSec=600" in hlp_text
+    assert "RestartMaxDelaySec=120" in hlp_text
+    assert "RestartSteps=5" in hlp_text
 
     desk1 = (
         isolated_home / ".local" / "share" / "applications" / "mypai-antigravity.desktop"
@@ -787,7 +799,7 @@ def test_install_uninstall_and_wrapper_dispatch(
     yml.write_text(
         sctl._yaml_dump(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "name": "mypai",
                 "engine": "bwrap",
                 "profiles": {"gui": {"capabilities": {"wayland": True, "x11": True}}},
@@ -911,7 +923,7 @@ def test_host_seeds_preserve_overwrite_and_flags(tmp_path: Path) -> None:
 
     cfg = sctl.parse_yaml_config(
         {
-            "schema_version": 1,
+            "schema_version": 2,
             "name": "demo",
             "host_seeds": [
                 ".gitconfig",
@@ -1051,42 +1063,48 @@ def test_bwrap_expose_sockets_creates_parent_dir_and_optional_mounts(
     assert f"BindReadOnlyPaths=-/tmp/never_created_dir:{isolated_home}/opt_dst" in sd
 
 
-def test_v1_sidecar_secrets_resolved_and_exported(
+def test_v1_schema_rejected_and_resume_socket_retry(
     isolated_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Bug #3: SidecarConfig.secrets generates secrets unit and per-sidecar 0600 env file."""
-    monkeypatch.setenv("SC_TEST_SECRET", "sidecar_tok_42")
-    raw = {
-        "schema_version": 1,
-        "name": "legacyapp",
-        "service": {
-            "enabled": True,
-            "cmd": "/usr/bin/sleep",
-            "args": ["60"],
-            "sidecars": [
-                {
-                    "name": "worker",
-                    "cmd": "/usr/bin/true",
-                    "secrets": {"WORKER_TOKEN": "env://SC_TEST_SECRET"},
-                }
-            ],
-        },
-    }
-    yml = isolated_home / ".config" / "systemd" / "user" / "legacyapp.yml"
-    yml.parent.mkdir(parents=True, exist_ok=True)
-    yml.write_text(sctl._yaml_dump(raw), encoding="utf-8")
+    """v1 schema is rejected clearly, and SecretResolver retries transient ConnectionError/socket resets."""
+    with pytest.raises(ValueError, match="Unsupported schema_version: 1"):
+        sctl.parse_yaml_config({"schema_version": 1, "name": "legacyapp"}, "legacyapp")
 
-    cfg = sctl.load_config("legacyapp")
-    sctl.write_units_and_desktops(cfg)
-    svc_text = (yml.parent / "legacyapp.service").read_text(encoding="utf-8")
-    assert "Requires=legacyapp-secrets.service" in svc_text
-    assert "legacyapp-sidecar-worker.env" in svc_text
-    assert (yml.parent / "legacyapp-secrets.service").is_file()
+    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "keepassxc-association.json"
+    entries = [
+        {
+            "uuid": "u-resume",
+            "url": "https://resume.localhost",
+            "login": "mypai",
+            "password": "recovered_after_reset",
+            "group": "Root/mypai",
+            "stringFields": [],
+        }
+    ]
+    with MockKeePassXCServer(entries=entries) as server:
+        server.pre_associate(cfg_file)
+        monkeypatch.setattr(sctl.time, "sleep", lambda _s: None)
+        with sctl.SecretResolver(
+            kpxc_socket=server.socket_path,
+            kpxc_config=str(cfg_file),
+            wait_unlock_s=5.0,
+            poll_interval_s=0.05,
+        ) as resolver:
+            attempts = {"n": 0}
+            real_get_client = resolver._get_client
 
-    assert sctl.cmd_secret_export("legacyapp") == 0
-    sc_env = isolated_home.parent / "run" / "sandbox-ctl" / "legacyapp-sidecar-worker.env"
-    assert sc_env.is_file()
-    assert 'WORKER_TOKEN="sidecar_tok_42"' in sc_env.read_text(encoding="utf-8")
+            def flaky_get_client(*, wait_s: float | None = None) -> Any:
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise ConnectionResetError("socket dropped on suspend")
+                if attempts["n"] == 2:
+                    raise sctl.KeystoreSocketError("socket recreating")
+                return real_get_client(wait_s=wait_s)
+
+            monkeypatch.setattr(resolver, "_get_client", flaky_get_client)
+            res = resolver.resolve_map({"TOK": "kpxc://mypai/mypai@resume.localhost"})
+            assert res == {"TOK": "recovered_after_reset"}
+            assert attempts["n"] == 3
 
 
 def test_secret_resolver_boot_wait_unlock_non_tty(
