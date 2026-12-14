@@ -1198,12 +1198,21 @@ class KeePassXCClient:
         if self._sock is None:
             raise ConnectionError("KeePassXC socket is not connected.")
         sock = self._sock
+        req_action = str(payload.get("action") or "")
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         if timeout_s is not None:
             sock.settimeout(timeout_s)
         try:
             sock.sendall(raw)
-            return self._recv_json(sock)
+            while True:
+                resp = self._recv_json(sock)
+                if (
+                    req_action
+                    and resp.get("action") in ("database-locked", "database-unlocked")
+                    and resp.get("action") != req_action
+                ):
+                    continue
+                return resp
         finally:
             if timeout_s is not None and self._sock is sock:
                 try:
@@ -1686,14 +1695,26 @@ class SecretResolver:
         can_prompt = sys.stdin.isatty() or bool(
             os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
         )
-        if self._wait_unlock_s > 0:
-            deadline = time.monotonic() + self._wait_unlock_s
+        wait_budget_s = (
+            self._wait_unlock_s
+            if self._wait_unlock_s > 0
+            else (30.0 if (can_prompt and not no_unlock) else 0.0)
+        )
+        if wait_budget_s > 0:
+            deadline = time.monotonic() + wait_budget_s
             prompted = False
-            print(
-                f"Warning: KeePassXC database is locked or unavailable while resolving '{target}'. "
-                f"Waiting up to {int(self._wait_unlock_s)}s for unlock...",
-                file=sys.stderr,
-            )
+            if self._wait_unlock_s > 0:
+                print(
+                    f"Warning: KeePassXC database is locked or unavailable while resolving '{target}'. "
+                    f"Waiting up to {int(wait_budget_s)}s for unlock...",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"Warning: KeePassXC database is locked while resolving '{target}'. "
+                    f"Requesting unlock (waiting up to {int(wait_budget_s)}s)...",
+                    file=sys.stderr,
+                )
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1717,24 +1738,11 @@ class SecretResolver:
                 except (KeystoreSocketError, TimeoutError, ConnectionError, OSError) as exc:
                     err_msg = str(exc)
                     self._reset_client()
-            raise KeystoreLockedError(
-                f"KeePassXC database remained locked or unavailable after {int(self._wait_unlock_s)}s "
-                f"while resolving '{target}'. ({err_msg})"
-            )
-
-        if can_prompt and not no_unlock:
-            print(
-                f"Warning: KeePassXC database is locked while resolving '{target}'. "
-                "Requesting unlock (waiting up to 30s)...",
-                file=sys.stderr,
-            )
-            try:
-                client = self._get_client(wait_s=5.0)
-                return op(client, True, 30.0)
-            except transient_errors as exc:
-                err_msg = str(exc)
-                if not isinstance(exc, KeystoreLockedError):
-                    self._reset_client()
+            if self._wait_unlock_s > 0:
+                raise KeystoreLockedError(
+                    f"KeePassXC database remained locked or unavailable after {int(wait_budget_s)}s "
+                    f"while resolving '{target}'. ({err_msg})"
+                )
         raise KeystoreLockedError(
             f"KeePassXC database is locked while resolving '{target}'. "
             f"Unlock KeePassXC and retry. ({err_msg})"

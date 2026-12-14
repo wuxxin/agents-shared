@@ -69,6 +69,7 @@ class MockKeePassXCServer:
         groups: list[dict[str, Any]] | None = None,
         locked: bool = False,
         unlock_after_locked_calls: int | None = None,
+        emit_unlock_event: bool = False,
         db_hash: str = "a1b2c3d4e5f60708",
         assoc_name: str = "sandbox-ctl",
     ) -> None:
@@ -90,6 +91,8 @@ class MockKeePassXCServer:
         )
         self.locked = locked
         self.unlock_after_locked_calls = unlock_after_locked_calls
+        self.emit_unlock_event = emit_unlock_event
+        self._pending_unlock_event = False
         self.locked_calls = 0
         self.db_hash = db_hash
         self.assoc_name = assoc_name
@@ -181,6 +184,9 @@ class MockKeePassXCServer:
                     consumed = len(text[: lead + end_idx].encode("utf-8"))
                     del buf[:consumed]
                     resp, box = self._process_message(req, server_sk, server_pk_b64, box)
+                    if self._pending_unlock_event:
+                        self._pending_unlock_event = False
+                        conn.sendall(b'{"action":"database-unlocked"}')
                     conn.sendall(json.dumps(resp, separators=(",", ":")).encode("utf-8"))
         except OSError:
             pass
@@ -231,6 +237,8 @@ class MockKeePassXCServer:
                     and self.locked_calls > self.unlock_after_locked_calls
                 ):
                     self.locked = False
+                    if self.emit_unlock_event:
+                        self._pending_unlock_event = True
                 else:
                     return (
                         {
@@ -749,6 +757,9 @@ def test_secret_resolver_locked_keystore_prompts_and_aborts(
         server.pre_associate(cfg_file)
         monkeypatch.setenv("DISPLAY", ":0")
         monkeypatch.delenv("SANDBOX_SECRET_NO_UNLOCK", raising=False)
+        now = {"t": 100.0}
+        monkeypatch.setattr(sctl.time, "monotonic", lambda: now["t"])
+        monkeypatch.setattr(sctl.time, "sleep", lambda s: now.__setitem__("t", now["t"] + s))
 
         with sctl.SecretResolver(kpxc_socket=server.socket_path, kpxc_config=str(cfg_file)) as res:
             with pytest.raises(sctl.KeystoreLockedError, match="locked"):
@@ -1154,6 +1165,46 @@ def test_secret_resolver_boot_wait_unlock_non_tty(
         assert sock_checks["n"] >= 2
         assert server.locked_calls == 3
         assert any(env.get("triggerUnlock") == "true" for _, env, _ in server.actions)
+
+
+def test_secret_resolver_interactive_unlock_polls_after_code1(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interactive unlock (wait_unlock_s=0 with DISPLAY) polls after immediate code 1 instead of exiting early."""
+    cfg_file = isolated_home / ".config" / "sandbox-ctl" / "keepassxc-association.json"
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("SANDBOX_SECRET_NO_UNLOCK", raising=False)
+
+    entries = [
+        {
+            "uuid": "u-interactive",
+            "url": "https://demo.localhost",
+            "login": "mypai",
+            "password": "interactive_unlocked_ok",
+            "group": "Root/mypai",
+            "stringFields": [],
+        }
+    ]
+    # Locked for initial probe (call 1), triggerUnlock attempt (call 2), and 1 poll (call 3);
+    # unlocks on call 4 and emits an unsolicited {"action": "database-unlocked"} broadcast.
+    with MockKeePassXCServer(
+        entries=entries, locked=True, unlock_after_locked_calls=3, emit_unlock_event=True
+    ) as server:
+        server.pre_associate(cfg_file)
+        monkeypatch.setattr(sctl.time, "sleep", lambda _s: None)
+
+        with sctl.SecretResolver(
+            kpxc_socket=server.socket_path,
+            kpxc_config=str(cfg_file),
+            wait_unlock_s=0.0,
+            poll_interval_s=0.05,
+        ) as resolver:
+            res = resolver.resolve("kpxc://mypai/mypai@demo.localhost")
+
+        assert res == "interactive_unlocked_ok"
+        assert server.locked_calls == 4
+        trigger_calls = [env for _, env, _ in server.actions if env.get("triggerUnlock") == "true"]
+        assert len(trigger_calls) == 1
 
 
 def test_secret_resolver_multi_db_association(isolated_home: Path) -> None:
