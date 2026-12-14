@@ -420,11 +420,13 @@ class DesktopEntryConfig:
 
 @dataclass
 class HooksConfig:
-    """Sandboxed install/uninstall lifecycle hooks."""
+    """Sandboxed and host-side install/uninstall lifecycle hooks."""
 
     run_uninstall_before_install: bool = True
     uninstall: list[str] = field(default_factory=list)
     install: list[str] = field(default_factory=list)
+    host_uninstall: list[str] = field(default_factory=list)
+    host_install: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -677,6 +679,8 @@ def parse_yaml_config(
         run_uninstall_before_install=bool(hooks_raw.get("run_uninstall_before_install", True)),
         uninstall=[str(c) for c in (hooks_raw.get("uninstall") or [])],
         install=[str(c) for c in (hooks_raw.get("install") or [])],
+        host_uninstall=[str(c) for c in (hooks_raw.get("host_uninstall") or [])],
+        host_install=[str(c) for c in (hooks_raw.get("host_install") or [])],
     )
 
     slices: dict[str, SliceConfig] = {}
@@ -3409,6 +3413,24 @@ def cmd_install(args: list[str]) -> int:
 
     write_units_and_desktops(cfg)
 
+    host_cmds_to_run: list[str] = []
+    if cfg.hooks.run_uninstall_before_install:
+        host_cmds_to_run.extend(cfg.hooks.host_uninstall)
+    host_cmds_to_run.extend(cfg.hooks.host_install)
+    if host_cmds_to_run:
+        host_env = dict(os.environ)
+        host_env["HOME"] = host_home()
+        if cfg.install_source:
+            host_env["LAUNCHER_INSTALL_SOURCE"] = cfg.install_source
+        for hook_cmd in host_cmds_to_run:
+            if hook_cmd.strip():
+                res = subprocess.run(["/bin/bash", "-c", hook_cmd], env=host_env, check=False)
+                if res.returncode != 0:
+                    print(
+                        f"Warning: host hook failed (rc={res.returncode}): {hook_cmd}",
+                        file=sys.stderr,
+                    )
+
     cmds_to_run: list[str] = []
     if cfg.hooks.run_uninstall_before_install:
         cmds_to_run.extend(cfg.hooks.uninstall)
@@ -3465,6 +3487,14 @@ def cmd_uninstall(app_name: str) -> int:
     for hook_cmd in cfg.hooks.uninstall:
         if hook_cmd.strip():
             run_sandbox(cfg, profile, ["/bin/bash", "-c", hook_cmd], resolve_secrets=False)
+    if cfg.hooks.host_uninstall:
+        host_env = dict(os.environ)
+        host_env["HOME"] = host_home()
+        if cfg.install_source:
+            host_env["LAUNCHER_INSTALL_SOURCE"] = cfg.install_source
+        for hook_cmd in cfg.hooks.host_uninstall:
+            if hook_cmd.strip():
+                subprocess.run(["/bin/bash", "-c", hook_cmd], env=host_env, check=False)
 
     bin_dir = Path(host_home()) / ".local" / "bin"
     for stub in [w.name for w in cfg.wrapper]:
