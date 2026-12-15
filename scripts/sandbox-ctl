@@ -2137,6 +2137,93 @@ def build_effective_profile(
     )
 
 
+def _validate_and_mkdir_under(root: Path, rel_dir: Path | str) -> Path:
+    """Validate every path component under root (refusing escaping symlinks) and mkdir."""
+    root.mkdir(parents=True, exist_ok=True)
+    real_root = root.resolve()
+    rel_path = Path(rel_dir)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"Refusing non-relative path under sandbox home: {rel_dir}")
+    cur = real_root
+    for part in rel_path.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            resolved = cur.resolve()
+            if not is_under(str(resolved), str(real_root)):
+                raise ValueError(
+                    f"Refusing symlink traversal outside sandbox home: {cur} -> {resolved}"
+                )
+        if not cur.exists():
+            cur.mkdir(mode=0o755, exist_ok=True)
+        elif not cur.is_dir():
+            raise ValueError(f"Expected directory under sandbox home, found non-directory: {cur}")
+    if not is_under(str(cur.resolve()), str(real_root)):
+        raise ValueError(f"Resolved path escapes sandbox home: {cur}")
+    return cur
+
+
+def _safe_target_under(root: Path, rel_file: Path | str) -> Path:
+    """Validate parent dirs and final path beneath root, refusing escaping symlinks."""
+    rel_path = Path(rel_file)
+    if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.name:
+        raise ValueError(f"Refusing non-relative path under sandbox home: {rel_file}")
+    parent = _validate_and_mkdir_under(root, rel_path.parent)
+    real_root = root.resolve()
+    dst = parent / rel_path.name
+    if dst.is_symlink():
+        resolved = dst.resolve()
+        if not is_under(str(resolved), str(real_root)):
+            raise ValueError(
+                f"Refusing symlink traversal outside sandbox home: {dst} -> {resolved}"
+            )
+    return dst
+
+
+def _atomic_write_bytes(dst: Path, data: bytes, mode: int = 0o644) -> None:
+    """Atomically write bytes to dst via O_NOFOLLOW sibling temp file + os.replace."""
+    tmp_path = dst.parent / f".{dst.name}.{os.getpid()}.{_secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dst)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_file(src: Path, dst: Path, mode: int | None = None) -> None:
+    """Atomically copy src to dst via O_NOFOLLOW sibling temp file + os.replace."""
+    st_mode = mode if mode is not None else stat.S_IMODE(src.stat().st_mode)
+    tmp_path = dst.parent / f".{dst.name}.{os.getpid()}.{_secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, st_mode)
+    try:
+        with src.open("rb") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh)
+        os.chmod(tmp_path, st_mode)
+        os.replace(tmp_path, dst)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_exec(src: Path, dst: Path) -> None:
+    """Atomically copy an executable script to dst (mode 0o755); no-op when src == dst."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if (dst.exists() or dst.is_symlink()) and src.resolve() == dst.resolve():
+        return
+    _atomic_copy_file(src, dst, mode=0o755)
+
+
 def initialize_sandbox(profile: EffectiveProfile) -> None:
     """Create persistent home, workspace, podman containers.conf, and sudo/pkexec stubs."""
     home = host_home()
@@ -2147,36 +2234,33 @@ def initialize_sandbox(profile: EffectiveProfile) -> None:
 
     if is_under(str(w_dir), home):
         rel = os.path.relpath(str(w_dir), home)
-        (p_home / rel).mkdir(parents=True, exist_ok=True)
+        _validate_and_mkdir_under(p_home, rel)
 
     if profile.capabilities.get("user_podman", False):
-        conf_file = p_home / ".config" / "containers" / "containers.conf"
+        conf_file = _safe_target_under(p_home, Path(".config") / "containers" / "containers.conf")
         if not conf_file.exists():
-            conf_file.parent.mkdir(parents=True, exist_ok=True)
-            conf_file.write_text(
+            conf_data = (
                 f'[engine]\nremote = true\nactive_service = "default"\n\n'
-                f'[engine.service_destinations.default]\nuri = "unix:///run/user/{host_uid()}/podman/podman.sock"\n',
-                encoding="utf-8",
-            )
+                f'[engine.service_destinations.default]\nuri = "unix:///run/user/{host_uid()}/podman/podman.sock"\n'
+            ).encode("utf-8")
+            _atomic_write_bytes(conf_file, conf_data, mode=0o644)
 
-    p_bin = p_home / ".local" / "bin"
-    p_bin.mkdir(parents=True, exist_ok=True)
+    _validate_and_mkdir_under(p_home, Path(".local") / "bin")
     current_script = Path(__file__).resolve()
-    dst_script = p_bin / LAUNCHER_NAME
+    dst_script = _safe_target_under(p_home, Path(".local") / "bin" / LAUNCHER_NAME)
     if current_script.is_file() and (
         not dst_script.exists() or current_script.stat().st_mtime > dst_script.stat().st_mtime
     ):
-        shutil.copy2(current_script, dst_script)
-        os.chmod(dst_script, 0o755)
+        _atomic_copy_exec(current_script, dst_script)
     for link_name in ("sudo", "pkexec"):
-        link_path = p_bin / link_name
+        link_path = _safe_target_under(p_home, Path(".local") / "bin" / link_name)
         if link_path.is_symlink() or link_path.exists():
             link_path.unlink()
         link_path.symlink_to(LAUNCHER_NAME)
 
     if profile.all_access:
-        (p_home / "real_home").mkdir(exist_ok=True)
-        user_link = p_home / f"real_{os.environ.get('USER', 'user')}"
+        _validate_and_mkdir_under(p_home, "real_home")
+        user_link = _safe_target_under(p_home, f"real_{os.environ.get('USER', 'user')}")
         if user_link.is_symlink() or user_link.exists():
             user_link.unlink()
         user_link.symlink_to("real_home")
@@ -2193,8 +2277,19 @@ def _ensure_mount_target(
     home = host_home()
     if target_path.startswith(home + "/"):
         rel = target_path[len(home) + 1 :]
-        real_target = Path(persistent_home) / rel
+        p_home = Path(persistent_home)
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise ValueError(f"Refusing non-relative mount target under sandbox home: {rel}")
+        parent = _validate_and_mkdir_under(p_home, rel_path.parent)
+        real_root = p_home.resolve()
+        real_target = parent / rel_path.name
         if real_target.is_symlink():
+            resolved = real_target.resolve()
+            if not is_under(str(resolved), str(real_root)):
+                raise ValueError(
+                    f"Refusing symlink traversal outside sandbox home: {real_target} -> {resolved}"
+                )
             real_target.unlink()
         try:
             real_target.mkdir(parents=True, exist_ok=True)
@@ -2247,27 +2342,27 @@ def build_systemd_properties(
         f"TemporaryFileSystem={home}",
         f"BindPaths={profile.persistent_home}:{home}",
         f"WorkingDirectory={target_cwd}",
-        f"Environment=HOME={home}",
-        f'Environment="SANDBOX_NAME={profile.sandbox_name_indicator}"',
+        _format_systemd_env("HOME", home),
+        _format_systemd_env("SANDBOX_NAME", profile.sandbox_name_indicator),
         "Environment=SANDBOX_ENGINE=systemd",
-        f"Environment=SANDBOX={profile.app_name}",
-        f"Environment=SANDBOX_CAPS={format_sandbox_caps(profile)}",
+        _format_systemd_env("SANDBOX", profile.app_name),
+        _format_systemd_env("SANDBOX_CAPS", format_sandbox_caps(profile)),
     ]
 
     cur_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin")
     local_bin = f"{home}/.local/bin"
     if local_bin not in cur_path.split(":"):
         cur_path = f"{local_bin}:{cur_path}"
-    props.append(f"Environment=PATH={cur_path}")
+    props.append(_format_systemd_env("PATH", cur_path))
 
     for k, v in profile.env.items():
         if k in secret_keys:
             continue
-        props.append(f"Environment={k}={v}")
+        props.append(_format_systemd_env(k, v))
     if not static:
         for k, v in os.environ.items():
             if k not in profile.env and k not in secret_keys and k.startswith(("OMP_", "LIFEOS_")):
-                props.append(f"Environment={k}={v}")
+                props.append(_format_systemd_env(k, v))
 
     for ef in profile.env_files:
         resolved_ef = resolve_path(ef.path, profile.env)
@@ -2334,73 +2429,107 @@ def build_systemd_properties(
     allow_xauth = False
     if caps.get("x11", False):
         if display:
-            props.append(f"Environment=DISPLAY={display}")
+            props.append(_format_systemd_env("DISPLAY", display))
         if xauth and os.path.isfile(xauth):
             if not xauth_is_xwayland or (
                 not static and caps.get("wayland", False) and caps.get("xdg_runtime", True)
             ):
                 allow_xauth = True
         if allow_xauth:
-            props.append(f"Environment=XAUTHORITY={xauth}")
+            props.append(_format_systemd_env("XAUTHORITY", xauth))
             props.append(f"BindReadOnlyPaths=-{xauth}:{xauth}")
         if display or allow_xauth:
             props.append("BindReadOnlyPaths=-/tmp/.X11-unix:/tmp/.X11-unix")
 
+    def _has_runtime_mounts_under(rt_dir: str) -> bool:
+        if caps.get("user_podman", False) and is_under(f"{host_run}/podman/podman.sock", rt_dir):
+            return True
+        if caps.get("keepassxc_browser_socket", False) and is_under(xdg_run, rt_dir):
+            return True
+        if caps.get("ssh_auth", False):
+            ssh_s = find_ssh_agent_socket()
+            if ssh_s and is_under(ssh_s, rt_dir):
+                return True
+        for sock_spec in profile.expose_sockets:
+            if is_under(sock_spec.dst, rt_dir):
+                return True
+        for item in profile.mounts.extra:
+            spec = parse_extra_mount(item, profile.env)
+            if is_under(spec.dst, rt_dir):
+                return True
+        return False
+
+    runtime_dirs = _dedup_list([p for p in (host_run, xdg_run) if p])
     if profile.all_access:
-        props.append(f"Environment=XDG_RUNTIME_DIR={xdg_run}")
+        props.append(_format_systemd_env("XDG_RUNTIME_DIR", xdg_run))
         if os.path.isdir(host_run):
             props.append(f"BindPaths={host_run}:{host_run}")
         if xdg_run != host_run and os.path.isdir(xdg_run):
             props.append(f"BindPaths={xdg_run}:{xdg_run}")
-    elif caps.get("xdg_runtime", True) and os.path.isdir(xdg_run):
-        props.append(f"Environment=XDG_RUNTIME_DIR={xdg_run}")
-        props.append(f"TemporaryFileSystem={xdg_run}")
-        if caps.get("wayland", False):
-            wl = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
-            for suffix in ("", ".lock"):
-                p = f"{xdg_run}/{wl}{suffix}"
-                if static or os.path.exists(p):
-                    props.append(f"BindPaths=-{p}:{p}")
-            if not static and caps.get("x11", False):
-                for auth_f in glob.glob(f"{xdg_run}/.mutter-Xwaylandauth*"):
-                    if auth_f != xauth or not allow_xauth:
-                        props.append(f"BindPaths=-{auth_f}:{auth_f}")
-        if caps.get("audio", False):
-            for item in (
-                "pipewire-0",
-                "pipewire-0.lock",
-                "pipewire-0-manager",
-                "pipewire-0-manager.lock",
-                "pulse",
-            ):
-                p = f"{xdg_run}/{item}"
-                if static or os.path.exists(p):
-                    props.append(f"BindPaths=-{p}:{p}")
-        if caps.get("dbus", False):
-            if static or os.path.exists(f"{xdg_run}/bus"):
-                props.append(f"BindPaths=-{xdg_run}/bus:{xdg_run}/bus")
-            if caps.get("systemd", False) and (static or os.path.isdir(f"{xdg_run}/systemd")):
-                props.append(f"BindPaths=-{xdg_run}/systemd:{xdg_run}/systemd")
+    elif caps.get("xdg_runtime", True):
+        if static or os.path.isdir(xdg_run):
+            props.append(_format_systemd_env("XDG_RUNTIME_DIR", xdg_run))
+        for rt_dir in runtime_dirs:
+            if static or os.path.isdir(rt_dir):
+                props.append(f"TemporaryFileSystem={rt_dir}")
+        if static or os.path.isdir(xdg_run):
+            if caps.get("wayland", False):
+                wl = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+                for suffix in ("", ".lock"):
+                    p = f"{xdg_run}/{wl}{suffix}"
+                    if static or os.path.exists(p):
+                        props.append(f"BindPaths=-{p}:{p}")
+                if not static and caps.get("x11", False):
+                    for auth_f in glob.glob(f"{xdg_run}/.mutter-Xwaylandauth*"):
+                        if auth_f != xauth or not allow_xauth:
+                            props.append(f"BindPaths=-{auth_f}:{auth_f}")
+            if caps.get("audio", False):
+                for item in (
+                    "pipewire-0",
+                    "pipewire-0.lock",
+                    "pipewire-0-manager",
+                    "pipewire-0-manager.lock",
+                    "pulse",
+                ):
+                    p = f"{xdg_run}/{item}"
+                    if static or os.path.exists(p):
+                        props.append(f"BindPaths=-{p}:{p}")
+            if caps.get("dbus", False):
+                if static or os.path.exists(f"{xdg_run}/bus"):
+                    props.append(f"BindPaths=-{xdg_run}/bus:{xdg_run}/bus")
+                if caps.get("systemd", False) and (static or os.path.isdir(f"{xdg_run}/systemd")):
+                    props.append(f"BindPaths=-{xdg_run}/systemd:{xdg_run}/systemd")
+    else:
+        props.append("UnsetEnvironment=XDG_RUNTIME_DIR")
+        for rt_dir in runtime_dirs:
+            if _has_runtime_mounts_under(rt_dir):
+                if static or os.path.isdir(rt_dir):
+                    props.append(f"TemporaryFileSystem={rt_dir}")
+            else:
+                props.append(f"InaccessiblePaths=-{rt_dir}")
 
-    if caps.get("dbus", False) and os.path.exists("/run/dbus/system_bus_socket"):
-        props.append("BindPaths=-/run/dbus/system_bus_socket:/run/dbus/system_bus_socket")
+    if caps.get("dbus", False):
+        if os.path.exists("/run/dbus/system_bus_socket"):
+            props.append("BindPaths=-/run/dbus/system_bus_socket:/run/dbus/system_bus_socket")
+    elif not profile.all_access:
+        props.append("InaccessiblePaths=-/run/dbus/system_bus_socket")
 
     if caps.get("user_podman", False):
         podman_sock = f"{host_run}/podman/podman.sock"
         if static or os.path.exists(podman_sock):
             props.append(f"BindPaths=-{podman_sock}:{podman_sock}")
-            props.append(f"Environment=CONTAINER_HOST=unix://{podman_sock}")
+            props.append(_format_systemd_env("CONTAINER_HOST", f"unix://{podman_sock}"))
 
     if caps.get("ssh_auth", False):
         ssh_sock = find_ssh_agent_socket()
         if ssh_sock:
-            props.append(f"Environment=SSH_AUTH_SOCK={ssh_sock}")
+            props.append(_format_systemd_env("SSH_AUTH_SOCK", ssh_sock))
             props.append(f"BindPaths=-{ssh_sock}:{ssh_sock}")
 
     if caps.get("keepassxc_browser_socket", False):
         kpxc_sock, kpxc_link = _find_kpxc_sockets(xdg_run)
         if kpxc_sock:
-            props.append(f"Environment=KEEPASSXC_BROWSER_SOCKET_PATH={kpxc_sock}")
+            props.append(_format_systemd_env("KEEPASSXC_BROWSER_SOCKET_PATH", kpxc_sock))
             if not profile.all_access:
                 props.append(f"BindPaths=-{kpxc_sock}:{kpxc_sock}")
                 if kpxc_link and kpxc_link != kpxc_sock:
@@ -2408,7 +2537,7 @@ def build_systemd_properties(
 
     if profile.all_access:
         props.append(f"BindPaths={home}:{home}/real_home")
-        props.append(f"Environment=REAL_HOME={home}/real_home")
+        props.append(_format_systemd_env("REAL_HOME", f"{home}/real_home"))
 
     for sock_spec in profile.expose_sockets:
         key = "BindReadOnlyPaths" if sock_spec.ro else "BindPaths"
@@ -2512,20 +2641,6 @@ def build_bwrap_args(
         if caps.get("kvm", False) and os.access("/dev/kvm", os.R_OK | os.W_OK):
             args.extend(["--dev-bind", "/dev/kvm", "/dev/kvm"])
 
-    if caps.get("user_podman", False):
-        podman_sock = f"{host_run}/podman/podman.sock"
-        if _is_socket(podman_sock):
-            args.extend(
-                [
-                    "--bind-try",
-                    podman_sock,
-                    podman_sock,
-                    "--setenv",
-                    "CONTAINER_HOST",
-                    f"unix://{podman_sock}",
-                ]
-            )
-
     ipc_share = caps.get("ipc_share", False)
     pid_share = caps.get("pid_share", False)
     if not ipc_share and not pid_share:
@@ -2556,43 +2671,72 @@ def build_bwrap_args(
         if (display or allow_xauth) and os.path.isdir("/tmp/.X11-unix"):
             args.extend(["--ro-bind-try", "/tmp/.X11-unix", "/tmp/.X11-unix"])
 
+    runtime_dirs = _dedup_list([p for p in (host_run, xdg_run) if p])
     if profile.all_access:
         if os.path.isdir(host_run):
             args.extend(["--bind", host_run, host_run])
         if xdg_run != host_run and os.path.isdir(xdg_run):
             args.extend(["--bind", xdg_run, xdg_run])
         args.extend(["--setenv", "XDG_RUNTIME_DIR", xdg_run])
-    elif caps.get("xdg_runtime", True) and os.path.isdir(xdg_run):
-        args.extend(["--tmpfs", xdg_run, "--setenv", "XDG_RUNTIME_DIR", xdg_run])
-        if caps.get("wayland", False):
-            wl = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
-            for suffix in ("", ".lock"):
-                p = f"{xdg_run}/{wl}{suffix}"
-                if os.path.exists(p):
-                    args.extend(["--bind", p, p])
-            if caps.get("x11", False):
-                for auth_f in glob.glob(f"{xdg_run}/.mutter-Xwaylandauth*"):
-                    if auth_f != xauth or not allow_xauth:
-                        args.extend(["--bind", auth_f, auth_f])
-        if caps.get("audio", False):
-            for item in (
-                "pipewire-0",
-                "pipewire-0.lock",
-                "pipewire-0-manager",
-                "pipewire-0-manager.lock",
-                "pulse",
-            ):
-                p = f"{xdg_run}/{item}"
-                if os.path.exists(p):
-                    args.extend(["--bind", p, p])
-        if caps.get("dbus", False):
-            if os.path.exists(f"{xdg_run}/bus"):
-                args.extend(["--bind", f"{xdg_run}/bus", f"{xdg_run}/bus"])
-            if caps.get("systemd", False) and os.path.isdir(f"{xdg_run}/systemd"):
-                args.extend(["--bind", f"{xdg_run}/systemd", f"{xdg_run}/systemd"])
+    else:
+        for rt_dir in runtime_dirs:
+            if os.path.isdir(rt_dir):
+                args.extend(["--tmpfs", rt_dir])
+        if caps.get("xdg_runtime", True) and os.path.isdir(xdg_run):
+            args.extend(["--setenv", "XDG_RUNTIME_DIR", xdg_run])
+            if caps.get("wayland", False):
+                wl = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+                for suffix in ("", ".lock"):
+                    p = f"{xdg_run}/{wl}{suffix}"
+                    if os.path.exists(p):
+                        args.extend(["--bind", p, p])
+                if caps.get("x11", False):
+                    for auth_f in glob.glob(f"{xdg_run}/.mutter-Xwaylandauth*"):
+                        if auth_f != xauth or not allow_xauth:
+                            args.extend(["--bind", auth_f, auth_f])
+            if caps.get("audio", False):
+                for item in (
+                    "pipewire-0",
+                    "pipewire-0.lock",
+                    "pipewire-0-manager",
+                    "pipewire-0-manager.lock",
+                    "pulse",
+                ):
+                    p = f"{xdg_run}/{item}"
+                    if os.path.exists(p):
+                        args.extend(["--bind", p, p])
+            if caps.get("dbus", False):
+                if os.path.exists(f"{xdg_run}/bus"):
+                    args.extend(["--bind", f"{xdg_run}/bus", f"{xdg_run}/bus"])
+                if caps.get("systemd", False) and os.path.isdir(f"{xdg_run}/systemd"):
+                    args.extend(["--bind", f"{xdg_run}/systemd", f"{xdg_run}/systemd"])
+        elif not caps.get("xdg_runtime", True):
+            args.extend(["--unsetenv", "XDG_RUNTIME_DIR"])
 
-    if caps.get("dbus", False) and os.path.exists("/run/dbus/system_bus_socket"):
-        args.extend(["--ro-bind-try", "/run/dbus/system_bus_socket", "/run/dbus/system_bus_socket"])
+    if caps.get("dbus", False):
+        if os.path.exists("/run/dbus/system_bus_socket"):
+            args.extend(
+                ["--ro-bind-try", "/run/dbus/system_bus_socket", "/run/dbus/system_bus_socket"]
+            )
+    elif not profile.all_access and os.path.isdir("/run/dbus"):
+        args.extend(["--tmpfs", "/run/dbus"])
+
+    if caps.get("user_podman", False):
+        podman_sock = f"{host_run}/podman/podman.sock"
+        if _is_socket(podman_sock):
+            pdir = os.path.dirname(podman_sock)
+            if pdir and pdir not in ("/", "."):
+                args.extend(["--dir", pdir])
+            args.extend(
+                [
+                    "--bind-try",
+                    podman_sock,
+                    podman_sock,
+                    "--setenv",
+                    "CONTAINER_HOST",
+                    f"unix://{podman_sock}",
+                ]
+            )
 
     if caps.get("ssh_auth", False):
         ssh_sock = find_ssh_agent_socket()
@@ -2655,15 +2799,16 @@ def build_bwrap_args(
 
 def _map_under(cwd: str, real_cwd: str, src: str, dst: str) -> tuple[int, str] | None:
     """Return (match_len, mapped_dst) if cwd (or its realpath) is under src (or its realpath)."""
+    real_src = os.path.realpath(src)
+    spec_len = len(real_src.rstrip("/"))
     if is_under(cwd, src):
         rel = os.path.relpath(cwd, src)
         mapped = dst if rel == "." else f"{dst}/{rel}"
-        return (len(src.rstrip("/")), mapped)
-    real_src = os.path.realpath(src)
+        return (spec_len, mapped)
     if is_under(real_cwd, real_src):
         rel = os.path.relpath(real_cwd, real_src)
         mapped = dst if rel == "." else f"{dst}/{rel}"
-        return (len(real_src.rstrip("/")), mapped)
+        return (spec_len, mapped)
     return None
 
 
@@ -2711,8 +2856,10 @@ def resolve_target_cwd(
         rel = os.path.relpath(real_cwd, real_home)
         mapped = home if rel == "." else f"{home}/{rel}"
         check = Path(profile.persistent_home) if rel == "." else Path(profile.persistent_home) / rel
-        if not check.is_dir() and profile.all_access:
-            return f"{home}/real_home" if rel == "." else f"{home}/real_home/{rel}"
+        if not check.is_dir():
+            if profile.all_access:
+                return f"{home}/real_home" if rel == "." else f"{home}/real_home/{rel}"
+            return home
         return mapped
     return cwd
 
@@ -3063,7 +3210,7 @@ def render_isolated_helper_unit(cfg: SandboxConfig, helper_name: str) -> str:
     if hlp.workdir:
         svc_lines.append(f"WorkingDirectory={resolve_path(hlp.workdir, env)}")
     for k, v in env.items():
-        svc_lines.append(f"Environment={k}={v}")
+        svc_lines.append(_format_systemd_env(k, v))
     for ef in hlp.env_files:
         prefix = "-" if ef.optional else ""
         svc_lines.append(f"EnvironmentFile={prefix}{resolve_path(ef.path, env)}")
@@ -3322,12 +3469,11 @@ def apply_host_seeds(
     copied: list[str] = []
     for seed in cfg.host_seeds:
         src = src_root / seed.path
-        dst = persistent_home / seed.path
         if not src.is_file():
             continue
+        dst = _safe_target_under(persistent_home, seed.path)
         if refresh_seeds or seed.overwrite or not dst.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            _atomic_copy_file(src, dst)
             copied.append(seed.path)
     return copied
 
@@ -3418,9 +3564,7 @@ def cmd_install(args: list[str]) -> int:
     bin_dir.mkdir(parents=True, exist_ok=True)
     script_target = bin_dir / LAUNCHER_NAME
     cur_script = Path(__file__).resolve()
-    if cur_script != script_target.resolve():
-        shutil.copy2(cur_script, script_target)
-        os.chmod(script_target, 0o755)
+    _atomic_copy_exec(cur_script, script_target)
 
     stub_script = Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME
     for w in cfg.wrapper:
@@ -3443,33 +3587,44 @@ def cmd_install(args: list[str]) -> int:
 
     write_units_and_desktops(cfg)
 
-    host_cmds_to_run: list[str] = []
-    if cfg.hooks.run_uninstall_before_install:
-        host_cmds_to_run.extend(cfg.hooks.host_uninstall)
-    host_cmds_to_run.extend(cfg.hooks.host_install)
-    if host_cmds_to_run:
+    if (
+        cfg.hooks.run_uninstall_before_install and cfg.hooks.host_uninstall
+    ) or cfg.hooks.host_install:
         host_env = dict(os.environ)
         host_env["HOME"] = host_home()
         if cfg.install_source:
             host_env["LAUNCHER_INSTALL_SOURCE"] = cfg.install_source
-        for hook_cmd in host_cmds_to_run:
+        if cfg.hooks.run_uninstall_before_install:
+            for hook_cmd in cfg.hooks.host_uninstall:
+                if hook_cmd.strip():
+                    res = subprocess.run(["/bin/bash", "-c", hook_cmd], env=host_env, check=False)
+                    if res.returncode != 0:
+                        print(
+                            f"Warning: host_uninstall hook failed (rc={res.returncode}): {hook_cmd}",
+                            file=sys.stderr,
+                        )
+        for hook_cmd in cfg.hooks.host_install:
             if hook_cmd.strip():
                 res = subprocess.run(["/bin/bash", "-c", hook_cmd], env=host_env, check=False)
                 if res.returncode != 0:
                     print(
-                        f"Warning: host hook failed (rc={res.returncode}): {hook_cmd}",
+                        f"Error: host_install hook failed (rc={res.returncode}): {hook_cmd}",
                         file=sys.stderr,
                     )
+                    return res.returncode
 
-    cmds_to_run: list[str] = []
     if cfg.hooks.run_uninstall_before_install:
-        cmds_to_run.extend(cfg.hooks.uninstall)
-    cmds_to_run.extend(cfg.hooks.install)
-    for hook_cmd in cmds_to_run:
+        for hook_cmd in cfg.hooks.uninstall:
+            if hook_cmd.strip():
+                rc = run_sandbox(cfg, profile, ["/bin/bash", "-c", hook_cmd], resolve_secrets=False)
+                if rc != 0:
+                    print(f"Warning: uninstall hook failed (rc={rc}): {hook_cmd}", file=sys.stderr)
+    for hook_cmd in cfg.hooks.install:
         if hook_cmd.strip():
             rc = run_sandbox(cfg, profile, ["/bin/bash", "-c", hook_cmd], resolve_secrets=False)
             if rc != 0:
-                print(f"Warning: hook failed (rc={rc}): {hook_cmd}", file=sys.stderr)
+                print(f"Error: install hook failed (rc={rc}): {hook_cmd}", file=sys.stderr)
+                return rc
 
     if is_systemd_running():
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
@@ -4019,9 +4174,19 @@ def cmd_secret_run(args: list[str]) -> int:
 
 
 def _systemd_env_quote(value: str) -> str:
-    """Quote a value safely for systemd EnvironmentFile=."""
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    """Quote a value safely for systemd Environment= / EnvironmentFile=."""
+    escaped = (
+        value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+    )
     return f'"{escaped}"'
+
+
+def _format_systemd_env(key: str, value: str) -> str:
+    """Format a systemd Environment= directive, quoting safely when needed."""
+    pair = f"{key}={value}"
+    if not value or any(ch in pair for ch in (" ", "\t", "\n", "\r", '"', "'", "\\")):
+        return f"Environment={_systemd_env_quote(pair)}"
+    return f"Environment={pair}"
 
 
 def _write_runtime_env_file(runtime_dir: Path, filename: str, resolved: dict[str, str]) -> None:
@@ -4292,9 +4457,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if sub in ("scriptcopy", "install-script", "copy-script"):
         dst = Path(host_home()) / ".local" / "bin" / LAUNCHER_NAME
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(Path(__file__).resolve(), dst)
-        os.chmod(dst, 0o755)
+        _atomic_copy_exec(Path(__file__).resolve(), dst)
         print(f"Copied {LAUNCHER_NAME} to {dst}")
         return 0
     if sub == "install":

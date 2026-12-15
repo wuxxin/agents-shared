@@ -1592,3 +1592,385 @@ def test_resolve_target_cwd_symlinked_rw_mount(isolated_home: Path, tmp_path: Pa
         sctl.resolve_target_cwd(prof_tie, cfg_tie.private_basepath, host_cwd=str(real_music))
         == f"{isolated_home}/public/music"
     )
+
+
+def test_xdg_runtime_false_and_dbus_false_masking(
+    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D4-1 & D4-9: xdg_runtime: false masks host_run & xdg_run and unsets XDG_RUNTIME_DIR; dbus: false masks system bus."""
+    custom_xdg = tmp_path / "custom-xdg-run"
+    custom_xdg.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(custom_xdg))
+    host_run = f"/run/user/{sctl.host_uid()}"
+
+    cfg = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "locked",
+            "general": {
+                "capabilities": {
+                    "xdg_runtime": False,
+                    "dbus": False,
+                    "wayland": False,
+                    "audio": False,
+                    "x11": False,
+                }
+            },
+        },
+        "locked",
+    )
+    prof = sctl.build_effective_profile(cfg)
+
+    sd_props = sctl.build_systemd_properties(prof, str(isolated_home), cfg.private_basepath)
+    assert "UnsetEnvironment=XDG_RUNTIME_DIR" in sd_props
+    assert all(not p.startswith("Environment=XDG_RUNTIME_DIR=") for p in sd_props)
+    assert f"InaccessiblePaths=-{host_run}" in sd_props
+    assert f"InaccessiblePaths=-{custom_xdg}" in sd_props
+    assert "InaccessiblePaths=-/run/dbus/system_bus_socket" in sd_props
+
+    bw_args = sctl.build_bwrap_args(prof, str(isolated_home), cfg.private_basepath)
+    assert "--unsetenv" in bw_args
+    unset_idx = bw_args.index("--unsetenv")
+    assert bw_args[unset_idx + 1] == "XDG_RUNTIME_DIR"
+    # custom_xdg must be masked via --tmpfs
+    tmpfs_targets = [bw_args[i + 1] for i, tok in enumerate(bw_args) if tok == "--tmpfs"]
+    assert str(custom_xdg) in tmpfs_targets
+    if Path(host_run).is_dir():
+        assert host_run in tmpfs_targets
+    if Path("/run/dbus").is_dir():
+        assert "/run/dbus" in tmpfs_targets
+    # Must NOT set XDG_RUNTIME_DIR
+    setenv_keys = [bw_args[i + 1] for i, tok in enumerate(bw_args) if tok == "--setenv"]
+    assert "XDG_RUNTIME_DIR" not in setenv_keys
+
+    # When a helper exposes a socket under XDG_RUNTIME_DIR even with xdg_runtime: false,
+    # systemd must use TemporaryFileSystem instead of InaccessiblePaths for that runtime dir.
+    cfg_sock = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "locked-sock",
+            "general": {
+                "capabilities": {"xdg_runtime": False, "dbus": False},
+                "helpers": ["h1"],
+            },
+            "helpers": {
+                "h1": {
+                    "cmd": "/usr/bin/true",
+                    "expose_sockets": [
+                        {
+                            "src": "$XDG_RUNTIME_DIR/mypai/sock",
+                            "dst": "$XDG_RUNTIME_DIR/mypai/sock",
+                            "ro": False,
+                        }
+                    ],
+                }
+            },
+        },
+        "locked-sock",
+    )
+    prof_sock = sctl.build_effective_profile(cfg_sock)
+    sd_sock = sctl.build_systemd_properties(
+        prof_sock, str(isolated_home), cfg_sock.private_basepath
+    )
+    assert "UnsetEnvironment=XDG_RUNTIME_DIR" in sd_sock
+    assert f"TemporaryFileSystem={custom_xdg}" in sd_sock
+    assert f"InaccessiblePaths=-{custom_xdg}" not in sd_sock
+
+
+def test_symlink_escape_guards_in_host_writes(isolated_home: Path, tmp_path: Path) -> None:
+    """D4-2: initialize_sandbox, apply_host_seeds, and _ensure_mount_target refuse escaping symlinks."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    victim_file = outside_dir / "victim.txt"
+    victim_file.write_text("KEEP_ME\n", encoding="utf-8")
+
+    # 1. initialize_sandbox: .local symlinked outside persistent_home
+    cfg = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "sym1",
+            "general": {"capabilities": {"user_podman": True}},
+        },
+        "sym1",
+    )
+    prof = sctl.build_effective_profile(cfg)
+    p_home = Path(prof.persistent_home)
+    p_home.mkdir(parents=True, exist_ok=True)
+    (p_home / ".local").symlink_to(outside_dir)
+    with pytest.raises(ValueError, match="symlink traversal"):
+        sctl.initialize_sandbox(prof)
+    assert not (outside_dir / "bin" / sctl.LAUNCHER_NAME).exists()
+
+    # 2. initialize_sandbox: .config symlinked outside persistent_home (user_podman containers.conf)
+    cfg1b = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "sym1b",
+            "general": {"capabilities": {"user_podman": True}},
+        },
+        "sym1b",
+    )
+    prof1b = sctl.build_effective_profile(cfg1b)
+    p_home1b = Path(prof1b.persistent_home)
+    p_home1b.mkdir(parents=True, exist_ok=True)
+    (p_home1b / ".config").symlink_to(outside_dir)
+    with pytest.raises(ValueError, match="symlink traversal"):
+        sctl.initialize_sandbox(prof1b)
+    assert not (outside_dir / "containers" / "containers.conf").exists()
+
+    # 3. apply_host_seeds: target file symlinked to outside victim file
+    host_dir = tmp_path / "host_seeds_src"
+    host_dir.mkdir()
+    (host_dir / ".gitconfig").write_text("OVERWRITTEN\n", encoding="utf-8")
+    seed_cfg = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "sym2",
+            "host_seeds": [{"path": ".gitconfig", "overwrite": True}],
+        },
+        "sym2",
+    )
+    sb_home2 = tmp_path / "sb_home2"
+    sb_home2.mkdir()
+    (sb_home2 / ".gitconfig").symlink_to(victim_file)
+    with pytest.raises(ValueError, match="symlink traversal"):
+        sctl.apply_host_seeds(seed_cfg, sb_home2, host_home_dir=host_dir)
+    assert victim_file.read_text(encoding="utf-8") == "KEEP_ME\n"
+
+    # 4. apply_host_seeds: intermediate parent directory symlinked outside persistent_home
+    (host_dir / ".config").mkdir()
+    (host_dir / ".config" / "mimeapps.list").write_text("BAD\n", encoding="utf-8")
+    seed_cfg2 = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "sym3",
+            "host_seeds": [{"path": ".config/mimeapps.list", "overwrite": True}],
+        },
+        "sym3",
+    )
+    sb_home3 = tmp_path / "sb_home3"
+    sb_home3.mkdir()
+    (sb_home3 / ".config").symlink_to(outside_dir)
+    with pytest.raises(ValueError, match="symlink traversal"):
+        sctl.apply_host_seeds(seed_cfg2, sb_home3, host_home_dir=host_dir)
+    assert not (outside_dir / "mimeapps.list").exists()
+
+    # 5. _ensure_mount_target: intermediate component symlinked outside persistent_home
+    sb_home4 = tmp_path / "sb_home4"
+    sb_home4.mkdir()
+    (sb_home4 / "escape").symlink_to(outside_dir)
+    with pytest.raises(ValueError, match="symlink traversal"):
+        sctl._ensure_mount_target(
+            str(tmp_path / "host_src"),
+            f"{isolated_home}/escape/nested_dir",
+            str(sb_home4),
+            create_host=False,
+        )
+    assert not (outside_dir / "nested_dir").exists()
+
+
+def test_cmd_install_fails_nonzero_on_hook_error(
+    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D4-3: cmd_install returns non-zero immediately on host_install or install hook failure."""
+    src_dir = tmp_path / "repo"
+    src_dir.mkdir()
+    systemctl_calls: list[list[str]] = []
+    sandbox_hooks_seen: list[list[str]] = []
+
+    monkeypatch.setattr(sctl, "is_systemd_running", lambda: True)
+    real_run = subprocess.run
+
+    def _spy_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if cmd and cmd[0] == "systemctl":
+            systemctl_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sctl.subprocess, "run", _spy_run)
+
+    # Case 1: host_install fails -> returns non-zero before sandbox install hooks and systemctl
+    (src_dir / "failhost.yml").write_text(
+        sctl._yaml_dump(
+            {
+                "schema_version": 2,
+                "name": "failhost",
+                "engine": "bwrap",
+                "hooks": {
+                    "run_uninstall_before_install": False,
+                    "host_install": ["exit 42"],
+                    "install": ["echo should-not-run"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sctl,
+        "run_sandbox",
+        lambda cfg, prof, cmd, **kw: (sandbox_hooks_seen.append(cmd), 0)[1],
+    )
+    rc = sctl.cmd_install(["failhost", "--no-seeds", "--new-config-from", str(src_dir)])
+    assert rc == 42
+    assert sandbox_hooks_seen == []
+    assert systemctl_calls == []
+
+    # Case 2: sandbox install hook fails -> returns non-zero before systemctl
+    (src_dir / "failsb.yml").write_text(
+        sctl._yaml_dump(
+            {
+                "schema_version": 2,
+                "name": "failsb",
+                "engine": "bwrap",
+                "hooks": {
+                    "run_uninstall_before_install": False,
+                    "install": ["exit 17"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sctl, "run_sandbox", lambda cfg, prof, cmd, **kw: 17)
+    rc2 = sctl.cmd_install(["failsb", "--no-seeds", "--new-config-from", str(src_dir)])
+    assert rc2 == 17
+    assert systemctl_calls == []
+
+
+def test_atomic_copy_exec_and_scriptcopy_same_file(isolated_home: Path, tmp_path: Path) -> None:
+    """D4-4: _atomic_copy_exec handles same-file no-op and atomic replace with 0o755."""
+    src = tmp_path / "script.py"
+    src.write_text("#!/usr/bin/env python3\nprint('v1')\n", encoding="utf-8")
+    src.chmod(0o644)
+
+    # Same file -> clean no-op (no SameFileError)
+    sctl._atomic_copy_exec(src, src)
+
+    # Atomic replace into new and existing destination
+    dst = tmp_path / "bin" / "sandbox-ctl"
+    sctl._atomic_copy_exec(src, dst)
+    assert dst.read_text(encoding="utf-8") == "#!/usr/bin/env python3\nprint('v1')\n"
+    assert stat.S_IMODE(dst.stat().st_mode) == 0o755
+    old_ino = dst.stat().st_ino
+
+    src.write_text("#!/usr/bin/env python3\nprint('v2')\n", encoding="utf-8")
+    sctl._atomic_copy_exec(src, dst)
+    assert dst.read_text(encoding="utf-8") == "#!/usr/bin/env python3\nprint('v2')\n"
+    assert dst.stat().st_ino != old_ino
+    assert stat.S_IMODE(dst.stat().st_mode) == 0o755
+    assert [p.name for p in dst.parent.iterdir()] == ["sandbox-ctl"]
+
+    # scriptcopy subcommand copies to ~/.local/bin/sandbox-ctl cleanly
+    assert sctl.main(["sandbox-ctl", "scriptcopy"]) == 0
+    installed = isolated_home / ".local" / "bin" / sctl.LAUNCHER_NAME
+    assert installed.is_file()
+    assert stat.S_IMODE(installed.stat().st_mode) == 0o755
+
+
+def test_map_under_ro_parent_longer_realpath_vs_symlinked_rw_child(
+    isolated_home: Path, tmp_path: Path
+) -> None:
+    """D4-5: _map_under compares realpath specificity in both branches so symlinked RW child beats RO parent."""
+    long_parent = tmp_path / "very_long_host_storage_volume_root" / "data"
+    child_rw = long_parent / "public"
+    sub = child_rw / "notes"
+    sub.mkdir(parents=True)
+
+    # Short symlink name ~/p -> .../very_long_host_storage_volume_root/data/public
+    short_link = isolated_home / "p"
+    short_link.symlink_to(child_rw)
+
+    cfg = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "spec",
+            "general": {
+                "mounts": {
+                    "extra": [
+                        f"{long_parent}:data_ro:ro",
+                        "~/p:public",
+                    ]
+                }
+            },
+        },
+        "spec",
+    )
+    prof = sctl.build_effective_profile(cfg)
+
+    # Lexical CWD through short symlink ~/p/notes must still map to RW ~/public/notes, not RO ~/data_ro/public/notes
+    assert (
+        sctl.resolve_target_cwd(prof, cfg.private_basepath, host_cwd=str(short_link / "notes"))
+        == f"{isolated_home}/public/notes"
+    )
+    # Physical CWD maps identically
+    assert (
+        sctl.resolve_target_cwd(prof, cfg.private_basepath, host_cwd=str(sub))
+        == f"{isolated_home}/public/notes"
+    )
+
+
+def test_systemd_environment_quoting(isolated_home: Path) -> None:
+    """D4-7: build_systemd_properties and render_isolated_helper_unit safely quote special Environment= values."""
+    cfg = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "envq",
+            "general": {
+                "env": {
+                    "SIMPLE": "plain_val",
+                    "WITH_SPACE": "hello world",
+                    "WITH_QUOTE": 'say "hi" \\ now',
+                    "WITH_SINGLE": "it's ok",
+                    "WITH_NEWLINE": "line1\nline2",
+                }
+            },
+            "helpers": {
+                "h_env": {
+                    "enabled": True,
+                    "cmd": "/usr/bin/true",
+                    "env": {
+                        "PLAIN": "abc",
+                        "TRICKY": 'a b "c" \\d',
+                    },
+                }
+            },
+        },
+        "envq",
+    )
+    prof = sctl.build_effective_profile(cfg)
+    props = sctl.build_systemd_properties(prof, str(isolated_home), cfg.private_basepath)
+    assert "Environment=SIMPLE=plain_val" in props
+    assert 'Environment="WITH_SPACE=hello world"' in props
+    assert 'Environment="WITH_QUOTE=say \\"hi\\" \\\\ now"' in props
+    assert 'Environment="WITH_SINGLE=it\'s ok"' in props
+    assert 'Environment="WITH_NEWLINE=line1\\nline2"' in props
+
+    helper_unit = sctl.render_isolated_helper_unit(cfg, "h_env")
+    assert "Environment=PLAIN=abc" in helper_unit
+    assert 'Environment="TRICKY=a b \\"c\\" \\\\d"' in helper_unit
+
+
+def test_resolve_target_cwd_falls_back_to_home_when_unmounted(isolated_home: Path) -> None:
+    """Host CWD under ~ that is not mounted and absent in persistent_home falls back to home (no 200/CHDIR)."""
+    unmounted_dir = isolated_home / "agent-shared" / "code" / "mypai"
+    unmounted_dir.mkdir(parents=True)
+
+    cfg = sctl.parse_yaml_config(
+        {
+            "schema_version": 2,
+            "name": "noextra",
+            "general": {"mounts": {"extra": []}},
+        },
+        "noextra",
+    )
+    prof = sctl.build_effective_profile(cfg)
+    assert (
+        sctl.resolve_target_cwd(prof, cfg.private_basepath, host_cwd=str(unmounted_dir))
+        == str(isolated_home)
+    )
+
+    # When the relative directory DOES exist inside persistent_home, map to it.
+    (Path(prof.persistent_home) / "agent-shared" / "code" / "mypai").mkdir(parents=True)
+    assert (
+        sctl.resolve_target_cwd(prof, cfg.private_basepath, host_cwd=str(unmounted_dir))
+        == str(unmounted_dir)
+    )
