@@ -2,6 +2,10 @@
 
 ## unintegrated New Models
 
+Generate an SVG from any picture: 
+  - https://huggingface.co/baidu/Unlimited-SVG
+
+  
 Image/video Gen:
   - interesting model: https://huggingface.co/Abiray/Minimax-H3-nvfp4-INT4-INT8-Convrot
 
